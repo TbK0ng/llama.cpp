@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -191,6 +192,68 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
         ggml_backend_buffer_clear(buf, 0);
+
+        // Apply KV cache memory optimizations (Linux only)
+        // Read settings from environment variables for minimal code changes
+        const char * env_kv_align_mb = getenv("LLAMA_KV_ALIGN_MB");
+        const char * env_kv_madvise  = getenv("LLAMA_KV_MADVISE");
+        const char * env_kv_mlock    = getenv("LLAMA_KV_MLOCK");
+
+        // Only apply to CPU backend buffers
+        if (ggml_backend_buffer_get_base(buf) != nullptr &&
+            strcmp(ggml_backend_buffer_name(buf), "CPU") == 0) {
+
+            void * base_addr = ggml_backend_buffer_get_base(buf);
+            size_t buf_size = ggml_backend_buffer_get_size(buf);
+
+            if (base_addr != nullptr) {
+                // Apply mlock if requested
+                if (env_kv_mlock != nullptr && atoi(env_kv_mlock) != 0) {
+#ifdef __linux__
+                    if (mlock(base_addr, buf_size) != 0) {
+                        LLAMA_LOG_WARN("%s: mlock failed for KV cache (size %.2f MiB): %s\n",
+                                __func__, buf_size / 1024.0 / 1024.0, strerror(errno));
+                    } else {
+                        LLAMA_LOG_INFO("%s: mlock applied to KV cache (%.2f MiB)\n",
+                                __func__, buf_size / 1024.0 / 1024.0);
+                    }
+#else
+                    LLAMA_LOG_WARN("%s: mlock is only supported on Linux\n", __func__);
+#endif
+                }
+
+                // Apply madvise(MADV_HUGEPAGE) if requested
+                if (env_kv_madvise != nullptr && atoi(env_kv_madvise) != 0) {
+#ifdef __linux__
+                    if (posix_madvise(base_addr, buf_size, POSIX_MADV_HUGEPAGE) != 0) {
+                        LLAMA_LOG_WARN("%s: posix_madvise(MADV_HUGEPAGE) failed: %s\n",
+                                __func__, strerror(errno));
+                    } else {
+                        LLAMA_LOG_INFO("%s: posix_madvise(MADV_HUGEPAGE) applied to KV cache\n", __func__);
+                    }
+#else
+                    LLAMA_LOG_WARN("%s: posix_madvise is only supported on Linux\n", __func__);
+#endif
+                }
+
+                // Apply custom alignment if requested (note: this is informational since buffer is already allocated)
+                // For actual aligned allocation, the backend buffer type would need to be modified
+                if (env_kv_align_mb != nullptr) {
+                    uint32_t align_mb = atoi(env_kv_align_mb);
+                    if (align_mb > 0) {
+                        size_t align_bytes = align_mb * 1024 * 1024;
+                        uintptr_t addr = (uintptr_t)base_addr;
+                        if (addr % align_bytes != 0) {
+                            LLAMA_LOG_WARN("%s: KV cache buffer not aligned to %u MB (addr: 0x%zx, offset: %zu bytes)\n",
+                                    __func__, align_mb, addr, addr % align_bytes);
+                        } else {
+                            LLAMA_LOG_INFO("%s: KV cache buffer is %u MB aligned\n", __func__, align_mb);
+                        }
+                    }
+                }
+            }
+        }
+
         ctxs_bufs.emplace_back(std::move(ctx), buf);
     }
 

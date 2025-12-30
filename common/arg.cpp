@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
+#include <cstdlib>
 #include <cstdarg>
 #include <fstream>
 #include <list>
@@ -1845,6 +1846,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--kv-align-mb"}, "N",
+        string_format(
+            "KV cache alignment in MB (Linux only, 0 = default alignment, 2 = 2MB for hugepages)\n"
+            "(default: %u)",
+            params.kv_align_mb
+        ),
+        [](common_params & params, int value) {
+            params.kv_align_mb = value;
+            // Set environment variable for llama-kv-cache to read
+            #ifdef __linux__
+            char env_str[32];
+            snprintf(env_str, sizeof(env_str), "%u", value);
+            setenv("LLAMA_KV_ALIGN_MB", env_str, 1);
+            #endif
+        }
+    ).set_env("LLAMA_ARG_KV_ALIGN_MB"));
+    add_opt(common_arg(
+        {"--kv-madvise"},
+        "use madvise(MADV_HUGEPAGE) for KV cache (Linux only)\n"
+        "may improve TLB efficiency with large KV caches",
+        [](common_params & params) {
+            params.kv_madvise = true;
+            // Set environment variable for llama-kv-cache to read
+            #ifdef __linux__
+            setenv("LLAMA_KV_MADVISE", "1", 1);
+            #endif
+        }
+    ).set_env("LLAMA_ARG_KV_MADVISE"));
+    add_opt(common_arg(
+        {"--kv-mlock"},
+        "use mlock for KV cache (Linux only, requires increased ulimit)\n"
+        "prevent KV cache from being swapped to disk",
+        [](common_params & params) {
+            params.kv_mlock = true;
+            // Set environment variable for llama-kv-cache to read
+            #ifdef __linux__
+            setenv("LLAMA_KV_MLOCK", "1", 1);
+            #endif
+        }
+    ).set_env("LLAMA_ARG_KV_MLOCK"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

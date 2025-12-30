@@ -436,6 +436,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // KV cache alignment and memory optimization (Linux only)
+    uint32_t kv_align_mb  = 0;  // KV cache alignment in MB (0 = default, 2 = 2MB for hugepages)
+    bool     kv_madvise   = false; // use madvise(MADV_HUGEPAGE) for KV cache
+    bool     kv_mlock     = false; // use mlock for KV cache (requires increased ulimit)
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
