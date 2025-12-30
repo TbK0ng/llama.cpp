@@ -1080,6 +1080,30 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
+    // A3: Prefetch next layer's KV cache data if enabled
+    static const bool kv_prefetch = getenv("LLAMA_KV_PREFETCH") != nullptr && atoi(getenv("LLAMA_KV_PREFETCH")) != 0;
+    if (kv_prefetch && il + 1 < (int32_t) hparams.n_layer) {
+        // Try to prefetch next layer's K cache
+        const int32_t il_next = il + 1;
+        if (map_layer_ids.find(il_next) != map_layer_ids.end()) {
+            const int32_t ikv_next = map_layer_ids.at(il_next);
+            auto * k_next = layers[ikv_next].k;
+            if (k_next && k_next->data) {
+                // Prefetch the first few cache lines of the next layer's K cache
+                const size_t prefetch_size = std::min(size_t(4096), ggml_nbytes(k_next)); // Prefetch up to 4KB
+                const char * ptr = (const char *) k_next->data;
+                // Prefetch in 64-byte cache line increments
+                for (size_t offset = 0; offset < prefetch_size; offset += 64) {
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(ptr + offset, 0, 3); // read, high temporal locality
+#elif defined(_MSC_VER)
+                    _mm_prefetch(ptr + offset, _MM_HINT_T0);
+#endif
+                }
+            }
+        }
+    }
+
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k),
@@ -1100,6 +1124,30 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    // A3: Prefetch next layer's KV cache data if enabled
+    static const bool kv_prefetch = getenv("LLAMA_KV_PREFETCH") != nullptr && atoi(getenv("LLAMA_KV_PREFETCH")) != 0;
+    if (kv_prefetch && il + 1 < (int32_t) hparams.n_layer) {
+        // Try to prefetch next layer's V cache
+        const int32_t il_next = il + 1;
+        if (map_layer_ids.find(il_next) != map_layer_ids.end()) {
+            const int32_t ikv_next = map_layer_ids.at(il_next);
+            auto * v_next = layers[ikv_next].v;
+            if (v_next && v_next->data) {
+                // Prefetch the first few cache lines of the next layer's V cache
+                const size_t prefetch_size = std::min(size_t(4096), ggml_nbytes(v_next)); // Prefetch up to 4KB
+                const char * ptr = (const char *) v_next->data;
+                // Prefetch in 64-byte cache line increments
+                for (size_t offset = 0; offset < prefetch_size; offset += 64) {
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(ptr + offset, 0, 3); // read, high temporal locality
+#elif defined(_MSC_VER)
+                    _mm_prefetch(ptr + offset, _MM_HINT_T0);
+#endif
+                }
+            }
+        }
+    }
 
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]

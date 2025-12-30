@@ -1888,6 +1888,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_MLOCK"));
     add_opt(common_arg(
+        {"--kv-prefetch"},
+        "prefetch next layer's KV cache data (may improve decode performance)\n"
+        "experimental feature, benefits may vary by hardware and model size",
+        [](common_params & params) {
+            params.kv_prefetch = true;
+            // Set environment variable for llama-kv-cache to read
+            setenv("LLAMA_KV_PREFETCH", "1", 1);
+        }
+    ).set_env("LLAMA_ARG_KV_PREFETCH"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {

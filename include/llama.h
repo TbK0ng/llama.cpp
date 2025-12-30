@@ -351,6 +351,7 @@ extern "C" {
         uint32_t kv_align_mb;   // KV cache alignment in MB (0 = default, 2 = 2MB alignment for hugepages)
         bool     kv_madvise;    // use madvise(MADV_HUGEPAGE) for KV cache
         bool     kv_mlock;      // use mlock for KV cache (requires increased ulimit)
+        bool     kv_prefetch;   // prefetch next layer's KV cache data
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

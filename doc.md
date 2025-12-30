@@ -66,6 +66,57 @@ LLAMA_KV_MADVISE=1 LLAMA_KV_MLOCK=1 ./build/bin/llama-cli -m model.gguf -p "Hell
 - **mlock**: 防止 KV cache 被 swap，减少延迟抖动（2-5%）
 - **MADV_HUGEPAGE**: 减少页表开销，提升 TLB 命中率（5-15%，取决于 KV cache 大小）
 
+---
+
+## 2025-12-30 - A3: KV cache 预取优化
+
+### 背景
+根据 `todo.md` 中的优化建议，实现 A3 优化：在访问 KV cache 时预取下一层数据到 CPU 缓存。
+
+### 实现方式
+在 `llama_kv_cache::get_k()` 和 `llama_kv_cache::get_v()` 中添加预取逻辑，当读取当前层 KV cache 时，预取下一层的 KV cache 数据到 CPU L1/L2 缓存中。
+
+### 修改文件清单
+
+#### 1. `src/llama-kv-cache.cpp`
+- 在 `get_k()` 函数中添加预取逻辑
+- 在 `get_v()` 函数中添加预取逻辑
+- 预取下一层的前 4KB 数据（64 cache lines）
+- 使用 `__builtin_prefetch(ptr, 0, 3)` 或 `_mm_prefetch(ptr, _MM_HINT_T0)`
+
+#### 2. `include/llama.h`
+- 在 `llama_context_params` 中添加 `bool kv_prefetch`
+
+#### 3. `common/common.h`
+- 在 `common_params` 中添加 `bool kv_prefetch`
+
+#### 4. `common/common.cpp`
+- 在 `common_context_params_to_llama()` 中传递参数
+
+#### 5. `common/arg.cpp`
+- 添加 CLI 参数 `--kv-prefetch`
+
+### 使用方式
+
+```bash
+# 启用 KV cache 预取
+./build/bin/llama-cli -m model.gguf --kv-prefetch -p "Hello"
+
+# 与其他优化组合使用
+./build/bin/llama-cli -m model.gguf --kv-madvise --kv-mlock --kv-prefetch -p "Hello"
+
+# 直接设置环境变量
+LLAMA_KV_PREFETCH=1 ./build/bin/llama-cli -m model.gguf -p "Hello"
+```
+
+### 注意事项
+1. 收益取决于 CPU 缓存大小和模型层数
+2. 对小模型或 CPU 缓存较小的情况收益有限
+3. 预取固定 4KB 数据，可根据实际需求调整
+
+### 预期收益
+- **预取优化**: 减少下一层 KV cache 读取延迟（2-5%，取决于硬件）
+
 ### 待实现
 
 #### A2: KV cache 分块/环形布局
@@ -76,11 +127,3 @@ LLAMA_KV_MADVISE=1 LLAMA_KV_MLOCK=1 ./build/bin/llama-cli -m model.gguf -p "Hell
   - 分块布局: `[n_embd, kv_size/block_size, block_size, n_stream]`
   - 需要修改: `src/llama-kv-cache.cpp` 的 tensor 创建
   - 需要修改: ggml attention 内核的 KV gather 访问模式
-
-#### A3: 预取优化
-- **风险**: 低-中，需要深入 ggml 内核
-- **收益**: 2-5%（不稳定）
-- **实现方案**:
-  - 在 KV cache 读取循环中添加 `__builtin_prefetch`
-  - 需要修改: `ggml/src/ggml-cpu/ops.cpp` 中的 attention 计算
-  - 考虑在 decode 循环中预取下一层/下一 head 的 KV 地址
