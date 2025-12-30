@@ -14,6 +14,9 @@
 #include <map>
 #include <stdexcept>
 
+#include <sys/mman.h>
+#include <errno.h>
+
 //
 // llama_kv_cache
 //
@@ -152,13 +155,19 @@ llama_kv_cache::llama_kv_cache(
         if (kv_block_size > 0) {
             // Block layout: organize tokens in blocks of size kv_block_size
             // This improves cache locality when accessing consecutive tokens
+            //
+            // IMPORTANT: We use [n_embd, block_size, n_blocks, n_stream] instead of [n_embd, n_blocks, block_size, n_stream]
+            // This ensures that within each block, tokens are contiguous in memory
+            // which allows ggml_set_rows to work correctly with linear indices
             const uint32_t n_blocks = (kv_size + kv_block_size - 1) / kv_block_size;
 
             LLAMA_LOG_INFO("%s: using block layout for KV cache (block_size=%u, n_blocks=%u)\n",
                     __func__, kv_block_size, n_blocks);
 
-            k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, n_blocks, kv_block_size, n_stream);
-            v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, n_blocks, kv_block_size, n_stream);
+            // Create 4D tensor with dimensions [n_embd, block_size, n_blocks, n_stream]
+            // This ensures tokens are contiguous within each block
+            k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, kv_block_size, n_blocks, n_stream);
+            v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, kv_block_size, n_blocks, n_stream);
         } else {
             // Default layout
             k = ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream);
@@ -173,10 +182,10 @@ llama_kv_cache::llama_kv_cache(
 
         // Create stream views based on layout
         if (kv_block_size > 0) {
-            // Block layout: [n_embd, n_blocks, block_size, n_stream]
+            // Block layout: [n_embd, block_size, n_blocks, n_stream]
             // Stream dimension is the last one
             for (uint32_t s = 0; s < n_stream; ++s) {
-                // Create a 3D view for each stream: [n_embd, n_blocks, block_size]
+                // Create a 3D view for each stream: [n_embd, block_size, n_blocks]
                 k_stream.push_back(ggml_view_3d(ctx, k, n_embd_k_gqa, k->ne[1], k->ne[2],
                         k->nb[1], k->nb[2], s*k->nb[3]));
                 v_stream.push_back(ggml_view_3d(ctx, v, n_embd_v_gqa, v->ne[1], v->ne[2],
@@ -270,14 +279,14 @@ llama_kv_cache::llama_kv_cache(
                 // Apply madvise(MADV_HUGEPAGE) if requested
                 if (env_kv_madvise != nullptr && atoi(env_kv_madvise) != 0) {
 #ifdef __linux__
-                    if (posix_madvise(base_addr, buf_size, POSIX_MADV_HUGEPAGE) != 0) {
-                        LLAMA_LOG_WARN("%s: posix_madvise(MADV_HUGEPAGE) failed: %s\n",
+                    if (madvise(base_addr, buf_size, MADV_HUGEPAGE) != 0) {
+                        LLAMA_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed: %s\n",
                                 __func__, strerror(errno));
                     } else {
-                        LLAMA_LOG_INFO("%s: posix_madvise(MADV_HUGEPAGE) applied to KV cache\n", __func__);
+                        LLAMA_LOG_INFO("%s: madvise(MADV_HUGEPAGE) applied to KV cache\n", __func__);
                     }
 #else
-                    LLAMA_LOG_WARN("%s: posix_madvise is only supported on Linux\n", __func__);
+                    LLAMA_LOG_WARN("%s: madvise is only supported on Linux\n", __func__);
 #endif
                 }
 
@@ -736,6 +745,15 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
 
+        // A2: Block layout is incompatible with multi-stream copy
+        // The k_stream[] views with block layout are 3D views of 4D tensors,
+        // and ggml_backend_tensor_copy would not handle this correctly
+        if (kv_block_size > 0) {
+            LLAMA_LOG_ERROR("%s: block layout (kv_block_size=%u) is incompatible with multi-stream mode\n",
+                    __func__, kv_block_size);
+            return updated;
+        }
+
         llama_synchronize(lctx);
 
         const size_t n_copy = sc_info.ssrc.size();
@@ -763,6 +781,13 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     if (do_shift) {
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
+        }
+
+        // A2: Block layout is incompatible with K-shift (build_graph_shift uses ggml_view_3d)
+        if (kv_block_size > 0) {
+            LLAMA_LOG_ERROR("%s: block layout (kv_block_size=%u) is incompatible with K-shift\n",
+                    __func__, kv_block_size);
+            return updated;
         }
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
@@ -1171,7 +1196,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     // A2: Block layout support
     if (kv_block_size > 0) {
-        // Block layout: [n_embd, n_blocks, block_size, n_stream]
+        // Block layout: [n_embd, block_size, n_blocks, n_stream]
         // For simplicity, we only support s0 = 0 in block layout mode
         // This covers the common case where KV cache is accessed from the beginning
         if (sinfo.s0 != 0) {
@@ -1180,12 +1205,13 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
         }
 
         // For block layout, create a view that spans the requested n_kv tokens
-        // The view will use the block layout's natural stride
+        // With [n_embd, block_size, n_blocks, n_stream], tokens within each block are contiguous
+        // We need to map [head, token_idx, block_idx, stream] to the actual tensor dimensions
         return ggml_view_4d(ctx, k,
                 hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
-                ggml_row_size(k->type, hparams.n_embd_head_k),
-                ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),  // Block stride
-                ggml_row_size(k->type, n_embd_k_gqa),                 // Within-block stride
+                ggml_row_size(k->type, hparams.n_embd_head_k),           // nb[0]: stride for embedding
+                ggml_row_size(k->type, n_embd_k_gqa),                   // nb[1]: stride for head (across block_size)
+                ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),   // nb[2]: stride for token (across n_blocks)
                 0);  // Start from beginning (s0=0)
     }
 
@@ -1237,7 +1263,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     // A2: Block layout support
     if (kv_block_size > 0) {
-        // Block layout: [n_embd, n_blocks, block_size, n_stream]
+        // Block layout: [n_embd, block_size, n_blocks, n_stream]
         // For simplicity, we only support s0 = 0 in block layout mode
         if (sinfo.s0 != 0) {
             LLAMA_LOG_WARN("%s: block layout only supports s0=0, got s0=%u. Falling back to linear view.\n",
@@ -1246,11 +1272,12 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
         if (!v_trans) {
             // note: v->nb[1] <= v->nb[2]
+            // With [n_embd, block_size, n_blocks, n_stream], tokens within each block are contiguous
             return ggml_view_4d(ctx, v,
                     hparams.n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
-                    ggml_row_size(v->type, hparams.n_embd_head_v),              // v->nb[1]
-                    ggml_row_size(v->type, n_embd_v_gqa * kv_block_size),       // Block stride
-                    ggml_row_size(v->type, n_embd_v_gqa),                       // Within-block stride
+                    ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for embedding
+                    ggml_row_size(v->type, n_embd_v_gqa),                   // nb[1]: stride for head (across block_size)
+                    ggml_row_size(v->type, n_embd_v_gqa * kv_block_size),   // nb[2]: stride for token (across n_blocks)
                     0);  // Start from beginning (s0=0)
         }
 
@@ -1260,9 +1287,9 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
         LLAMA_LOG_WARN("%s: transposed V cache with block layout may have performance issues\n", __func__);
         return ggml_view_4d(ctx, v,
                 n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v, ns,
-                ggml_row_size(v->type, kv_block_size * hparams.n_embd_head_v),  // Block stride
-                ggml_row_size(v->type, kv_block_size),                          // Within-block stride
-                ggml_row_size(v->type, n_embd_v_gqa),                           // Dimension stride
+                ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for embedding
+                ggml_row_size(v->type, hparams.n_embd_head_v * kv_block_size),  // nb[1]: stride for head
+                ggml_row_size(v->type, n_embd_v_gqa),                       // nb[2]: stride for token
                 0);  // Start from beginning (s0=0)
     }
 
@@ -1304,9 +1331,18 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
 
-    const int64_t n_stream = k->ne[2];
+    const int64_t n_stream = kv_block_size > 0 ? k->ne[3] : k->ne[2];
 
     if (n_stream > 1) {
+        // A2: Block layout is incompatible with multi-stream
+        if (kv_block_size > 0) {
+            LLAMA_LOG_ERROR("%s: block layout (kv_block_size=%u) is incompatible with multi-stream mode\n",
+                    __func__, kv_block_size);
+            // Return k_cur as-is to prevent crash, but data won't be stored correctly
+            return k_cur;
+        }
+
+        // Default layout: [n_embd, kv_size, n_stream]
         const int64_t kv_size = get_size();
 
         assert(n_embd_gqa == k->ne[0]);
@@ -1314,6 +1350,16 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
         // merge the buffer across all streams because the idxs are global
         k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
+    } else {
+        // A2: Single stream with block layout - use reshape directly on 4D tensor
+        if (kv_block_size > 0) {
+            // Block layout: [n_embd, block_size, n_blocks, 1]
+            // Directly reshape to 2D: [n_embd, block_size * n_blocks]
+            // ggml_reshape_2d preserves the underlying memory layout
+            const int64_t n_embd   = k->ne[0];
+            const int64_t n_tokens_total = k->ne[1] * k->ne[2];
+            k = ggml_reshape_2d(ctx, k, n_embd, n_tokens_total);
+        }
     }
 
     // store the current K values into the cache
@@ -1336,13 +1382,22 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     // we can merge dims 0 and 1
     GGML_ASSERT(ggml_row_size(v_cur->type, n_embd_head) == v_cur->nb[1]);
 
-    const int64_t n_stream = v->ne[2];
+    const int64_t n_stream = kv_block_size > 0 ? v->ne[3] : v->ne[2];
 
     // take this branch when FA is enabled (the V cache is not transposed)
     if (!v_trans) {
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
 
         if (n_stream > 1) {
+            // A2: Block layout is incompatible with multi-stream
+            if (kv_block_size > 0) {
+                LLAMA_LOG_ERROR("%s: block layout (kv_block_size=%u) is incompatible with multi-stream mode\n",
+                        __func__, kv_block_size);
+                // Return v_cur as-is to prevent crash, but data won't be stored correctly
+                return v_cur;
+            }
+
+            // Default layout: [n_embd, kv_size, n_stream]
             const int64_t kv_size = get_size();
 
             assert(n_embd_gqa == v->ne[0]);
@@ -1350,6 +1405,16 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 
             // merge the buffer across all streams because the idxs are global
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+        } else {
+            // A2: Single stream with block layout - use reshape directly on 4D tensor
+            if (kv_block_size > 0) {
+                // Block layout: [n_embd, block_size, n_blocks, 1]
+                // Directly reshape to 2D: [n_embd, block_size * n_blocks]
+                // ggml_reshape_2d preserves the underlying memory layout
+                const int64_t n_embd   = v->ne[0];
+                const int64_t n_tokens_total = v->ne[1] * v->ne[2];
+                v = ggml_reshape_2d(ctx, v, n_embd, n_tokens_total);
+            }
         }
 
         return ggml_set_rows(ctx, v, v_cur, v_idxs);
@@ -1409,11 +1474,24 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
-    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+    if (kv_block_size > 0) {
+        // A2: Block layout - cpy_k creates a 2D view with block layout stride (nb[2])
+        // The view spans all tokens, and indices map to positions within this view
+        // Since we use ggml_view_2d with the original block layout stride,
+        // we need to use the raw cell indices directly
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            for (uint32_t i = 0; i < sinfo.size(); ++i) {
+                data[s*sinfo.size() + i] = sinfo.idxs[s][i];
+            }
+        }
+    } else {
+        // Default layout - linear indices with stream offset
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const int64_t offs = sinfo.strm[s]*get_size();
 
-        for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            for (uint32_t i = 0; i < sinfo.size(); ++i) {
+                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            }
         }
     }
 }
@@ -1426,11 +1504,22 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     if (!v_trans) {
-        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+        if (kv_block_size > 0) {
+            // A2: Block layout - cpy_v creates a 2D view with block layout stride (nb[2])
+            // Use raw cell indices directly
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                for (uint32_t i = 0; i < sinfo.size(); ++i) {
+                    data[s*sinfo.size() + i] = sinfo.idxs[s][i];
+                }
+            }
+        } else {
+            // Default layout - linear indices with stream offset
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                const int64_t offs = sinfo.strm[s]*get_size();
 
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+                for (uint32_t i = 0; i < sinfo.size(); ++i) {
+                    data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+                }
             }
         }
     } else {

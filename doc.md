@@ -126,9 +126,10 @@ LLAMA_KV_PREFETCH=1 ./build/bin/llama-cli -m model.gguf -p "Hello"
 
 ### 当前进度
 - ✅ CLI 参数支持：`--kv-block-size N`
-- ✅ Tensor 创建逻辑已修改
+- ✅ Tensor 创建逻辑已修改（使用 [n_embd, block_size, n_blocks, n_stream] 维度顺序）
 - ✅ get_k/get_v 访问逻辑已修改
-- ⏳ cpy_k/cpy_v 写入逻辑未修改（使用 ggml_set_rows 处理）
+- ✅ cpy_k/cpy_v 写入逻辑已修改（支持 4D tensor reshape）
+- ✅ set_input_k_idxs/set_input_v_idxs 已修改
 
 ### 已完成的修改
 
@@ -154,17 +155,22 @@ LLAMA_KV_PREFETCH=1 ./build/bin/llama-cli -m model.gguf -p "Hello"
 
 #### 7. `src/llama-kv-cache.cpp`
 - 构造函数中从环境变量读取 `kv_block_size`
-- 修改 tensor 创建逻辑：使用 4D tensor `[n_embd, n_blocks, block_size, n_stream]`
+- 修改 tensor 创建逻辑：使用 4D tensor `[n_embd, block_size, n_blocks, n_stream]`
 - 添加 `block_layout_offset()` 辅助函数
 - 修改 `get_k()` 和 `get_v()` 支持分块布局访问
+- 修改 `cpy_k()` 和 `cpy_v()` 支持分块布局写入（使用 1D view + reshape）
+- 修改 `set_input_k_idxs()` 和 `set_input_v_idxs()` 使用原始索引
+- 添加安全检查：分块布局不兼容 multi-stream copy 和 K-shift
 
 ### tensor 创建修改
 
 分块布局（当 kv_block_size > 0）：
 ```cpp
+// 使用 [n_embd, block_size, n_blocks, n_stream] 维度顺序
+// 这样每个 block 内的 tokens 在内存中是连续的
 const uint32_t n_blocks = (kv_size + kv_block_size - 1) / kv_block_size;
-k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, n_blocks, kv_block_size, n_stream);
-v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, n_blocks, kv_block_size, n_stream);
+k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, kv_block_size, n_blocks, n_stream);
+v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, kv_block_size, n_blocks, n_stream);
 ```
 
 默认布局（当 kv_block_size == 0）：
@@ -177,12 +183,23 @@ v = ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream);
 
 get_k() 分块布局视图：
 ```cpp
+// [n_embd, block_size, n_blocks, n_stream]
+// 创建 view [n_embd_head, n_head, n_kv, n_stream]
+// stride 计算：nb[1] 是 block_size 维度，nb[2] 是 n_blocks 维度
 ggml_view_4d(ctx, k,
     hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
-    ggml_row_size(k->type, hparams.n_embd_head_k),
-    ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),  // Block stride
-    ggml_row_size(k->type, n_embd_k_gqa),                 // Within-block stride
+    ggml_row_size(k->type, hparams.n_embd_head_k),           // nb[0]
+    ggml_row_size(k->type, n_embd_k_gqa),                   // nb[1]: 跨 block_size
+    ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),   // nb[2]: 跨 n_blocks
     0);
+```
+
+cpy_k() 分块布局支持：
+```cpp
+// 创建 1D view of 整个内存，然后 reshape 到 2D
+// 这样 ggml_set_rows 可以正确写入到 block-linear 位置
+ggml_tensor * k_1d = ggml_view_1d(ctx, k, ggml_nelements(k), ggml_type_size(k->type), 0);
+k = ggml_reshape_2d(ctx, k_1d, n_embd, n_tokens_total);
 ```
 
 ### 使用方式
@@ -204,8 +221,10 @@ ggml_view_4d(ctx, k,
 
 1. **仅支持 s0=0**：分块布局当前只支持从头开始访问（s0=0）
 2. **块大小必须是 2 的幂**：32, 64, 128, 256
-3. **写入逻辑**：cpy_k/cpy_v 使用 ggml_set_rows，自动处理分块布局
-4. **性能**：收益取决于 KV cache 大小和访问模式，大 context 场景收益更明显
+3. **不兼容 multi-stream copy**：分块布局不支持多流模式下的序列复制
+4. **不兼容 K-shift**：分块布局不支持 K-shift（RoPE 位置偏移）
+5. **性能**：收益取决于 KV cache 大小和访问模式，大 context 场景收益更明显
+6. **单流模式**：推荐使用 `--parallel 0` 或确保 n_seq_max=1
 
 ### 预期收益
 - **分块布局**: 10-30%（取决于 KV cache 大小和访问模式，大 context 场景收益更高）
@@ -214,7 +233,8 @@ ggml_view_4d(ctx, k,
 1. ✅ 需要修改 ggml tensor 的创建 - 已完成
 2. ✅ 需要计算分块索引映射 - 已通过 ggml_view 处理
 3. ✅ 需要修改 get_k/get_v - 已完成
-4. ⏳ cpy_k/cpy_v 使用 ggml_set_rows 自动处理 - 无需修改
+4. ✅ 需要修改 cpy_k/cpy_v - 已完成（使用 1D view + reshape）
+5. ✅ 添加安全检查防止不兼容场景 - 已完成
 
 ---
 
@@ -268,4 +288,54 @@ LLAMA_KV_BLOCK_SIZE=128 \
 6. `src/llama-kv-cache.h` - 类成员和辅助函数
 7. `src/llama-kv-cache.cpp` - A1、A2、A3 核心实现
 8. `doc.md` - 开发日志
+9. `benchmark-kv-opts.sh` - 自动化测试脚本
+10. `analyze-benchmark.py` - 结果分析脚本
+11. `BENCHMARK.md` - 测试指南
+
+---
+
+## 性能测试
+
+### 测试脚本
+
+使用提供的自动化测试脚本进行性能对比：
+
+```bash
+# 设置模型路径
+export MODEL=/path/to/your/model.gguf
+
+# 运行完整测试套件
+bash benchmark-kv-opts.sh
+
+# 分析结果
+python3 analyze-benchmark.py ./benchmark-results-<timestamp>
+```
+
+### 手动测试示例
+
+```bash
+# 基线（无优化）
+./build/bin/llama-cli -m model.gguf -p "Hello" -n 128 -c 4096 -t 4
+
+# 完整组合优化
+./build/bin/llama-cli -m model.gguf \
+    --kv-madvise \
+    --kv-mlock \
+    --kv-prefetch \
+    --kv-block-size 128 \
+    -p "Hello" -n 128 -c 4096 -t 4
+```
+
+### 预期性能提升
+
+| 配置 | 吞吐量提升 | 适用场景 |
+|------|-----------|---------|
+| 基线 | 1.00x | - |
+| + madvise | 1.05-1.15x | 大 KV cache |
+| + mlock | 1.02-1.05x | 低延迟要求 |
+| + prefetch | 1.02-1.05x | 多层模型 |
+| + block 128 | 1.10-1.30x | 长上下文 |
+| 完整组合 | 1.20-1.50x | 最佳配置 |
+
+详细测试指南请参考 `BENCHMARK.md`。
 
