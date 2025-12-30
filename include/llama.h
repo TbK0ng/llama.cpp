@@ -352,6 +352,7 @@ extern "C" {
         bool     kv_madvise;    // use madvise(MADV_HUGEPAGE) for KV cache
         bool     kv_mlock;      // use mlock for KV cache (requires increased ulimit)
         bool     kv_prefetch;   // prefetch next layer's KV cache data
+        uint32_t kv_block_size; // KV cache block size for tiled layout (0 = disabled, 64/128/256 recommended)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

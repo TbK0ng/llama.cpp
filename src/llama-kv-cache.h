@@ -223,6 +223,9 @@ private:
     // required padding
     const uint32_t n_pad = 1;
 
+    // KV cache block size for tiled layout (0 = disabled)
+    const uint32_t kv_block_size = 0;
+
     // SWA
     const uint32_t n_swa = 0;
 
@@ -258,6 +261,10 @@ private:
     size_t size_v_bytes() const;
 
     bool is_masked_swa(llama_pos p0, llama_pos p1) const;
+
+    // A2: Block layout helper functions
+    // Calculate byte offset in block layout for a given linear token index
+    size_t block_layout_offset(size_t linear_idx, size_t row_size, size_t n_embd) const;
 
     ggml_tensor * build_rope_shift(
             const llama_cparams & cparams,

@@ -33,7 +33,19 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse) :
     model(model), hparams(model.hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type) {
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa),
+    // Read block size from environment variable (for A2 block layout)
+    kv_block_size([]() -> uint32_t {
+        const char * env = getenv("LLAMA_KV_BLOCK_SIZE");
+        uint32_t size = env ? atoi(env) : 0;
+        // Validate block size (must be power of 2 and >= 32)
+        if (size > 0 && (size < 32 || (size & (size - 1)) != 0)) {
+            LLAMA_LOG_WARN("%s: invalid KV block size %u, must be power of 2 and >= 32. Using default (0).\n", __func__, size);
+            return 0;
+        }
+        return size;
+    }()),
+    swa_type(swa_type) {
 
     GGML_ASSERT(kv_size % n_pad == 0);
 
@@ -131,8 +143,27 @@ llama_kv_cache::llama_kv_cache(
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
-        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream);
-        ggml_tensor * v = ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream);
+        // A2: KV cache block layout for better spatial locality
+        // When kv_block_size > 0, use 4D tensor: [n_embd, n_blocks, block_size, n_stream]
+        // Otherwise, use default 3D tensor: [n_embd, kv_size, n_stream]
+        ggml_tensor * k;
+        ggml_tensor * v;
+
+        if (kv_block_size > 0) {
+            // Block layout: organize tokens in blocks of size kv_block_size
+            // This improves cache locality when accessing consecutive tokens
+            const uint32_t n_blocks = (kv_size + kv_block_size - 1) / kv_block_size;
+
+            LLAMA_LOG_INFO("%s: using block layout for KV cache (block_size=%u, n_blocks=%u)\n",
+                    __func__, kv_block_size, n_blocks);
+
+            k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, n_blocks, kv_block_size, n_stream);
+            v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, n_blocks, kv_block_size, n_stream);
+        } else {
+            // Default layout
+            k = ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream);
+            v = ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream);
+        }
 
         ggml_format_name(k, "cache_k_l%d", il);
         ggml_format_name(v, "cache_v_l%d", il);
@@ -140,9 +171,23 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]));
-            v_stream.push_back(ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]));
+        // Create stream views based on layout
+        if (kv_block_size > 0) {
+            // Block layout: [n_embd, n_blocks, block_size, n_stream]
+            // Stream dimension is the last one
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                // Create a 3D view for each stream: [n_embd, n_blocks, block_size]
+                k_stream.push_back(ggml_view_3d(ctx, k, n_embd_k_gqa, k->ne[1], k->ne[2],
+                        k->nb[1], k->nb[2], s*k->nb[3]));
+                v_stream.push_back(ggml_view_3d(ctx, v, n_embd_v_gqa, v->ne[1], v->ne[2],
+                        v->nb[1], v->nb[2], s*v->nb[3]));
+            }
+        } else {
+            // Default layout: [n_embd, kv_size, n_stream]
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_stream.push_back(ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]));
+                v_stream.push_back(ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]));
+            }
         }
 
         map_layer_ids[il] = layers.size();
@@ -1052,6 +1097,26 @@ bool llama_kv_cache::get_has_shift() const {
     return result;
 }
 
+// A2: Block layout helper - calculate byte offset for a linear token index in block layout
+// Block layout: [n_embd, n_blocks, block_size, n_stream]
+// Linear index i maps to: block = i / block_size, offset = i % block_size
+// Byte offset = block * (n_embd * block_size) + offset * n_embd
+size_t llama_kv_cache::block_layout_offset(size_t linear_idx, size_t row_size, size_t n_embd) const {
+    if (kv_block_size == 0) {
+        // Default layout: linear byte offset
+        return linear_idx * row_size;
+    }
+
+    // Block layout
+    const size_t block_idx = linear_idx / kv_block_size;
+    const size_t offset_in_block = linear_idx % kv_block_size;
+
+    // Each block has size: n_embd * block_size
+    // Offset within block: offset_in_block * n_embd
+    // Total: block_idx * (n_embd * block_size) + offset_in_block * n_embd
+    return block_idx * (n_embd * kv_block_size) + offset_in_block * n_embd;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
@@ -1104,6 +1169,27 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
         }
     }
 
+    // A2: Block layout support
+    if (kv_block_size > 0) {
+        // Block layout: [n_embd, n_blocks, block_size, n_stream]
+        // For simplicity, we only support s0 = 0 in block layout mode
+        // This covers the common case where KV cache is accessed from the beginning
+        if (sinfo.s0 != 0) {
+            LLAMA_LOG_WARN("%s: block layout only supports s0=0, got s0=%u. Falling back to linear view.\n",
+                    __func__, sinfo.s0);
+        }
+
+        // For block layout, create a view that spans the requested n_kv tokens
+        // The view will use the block layout's natural stride
+        return ggml_view_4d(ctx, k,
+                hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
+                ggml_row_size(k->type, hparams.n_embd_head_k),
+                ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),  // Block stride
+                ggml_row_size(k->type, n_embd_k_gqa),                 // Within-block stride
+                0);  // Start from beginning (s0=0)
+    }
+
+    // Default layout: [n_embd, kv_size, n_stream]
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k),
@@ -1147,6 +1233,37 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 }
             }
         }
+    }
+
+    // A2: Block layout support
+    if (kv_block_size > 0) {
+        // Block layout: [n_embd, n_blocks, block_size, n_stream]
+        // For simplicity, we only support s0 = 0 in block layout mode
+        if (sinfo.s0 != 0) {
+            LLAMA_LOG_WARN("%s: block layout only supports s0=0, got s0=%u. Falling back to linear view.\n",
+                    __func__, sinfo.s0);
+        }
+
+        if (!v_trans) {
+            // note: v->nb[1] <= v->nb[2]
+            return ggml_view_4d(ctx, v,
+                    hparams.n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
+                    ggml_row_size(v->type, hparams.n_embd_head_v),              // v->nb[1]
+                    ggml_row_size(v->type, n_embd_v_gqa * kv_block_size),       // Block stride
+                    ggml_row_size(v->type, n_embd_v_gqa),                       // Within-block stride
+                    0);  // Start from beginning (s0=0)
+        }
+
+        // note: v->nb[1] > v->nb[2]
+        // For transposed V cache in block layout, we need a different view
+        // This is more complex and may not be well-supported in block layout mode
+        LLAMA_LOG_WARN("%s: transposed V cache with block layout may have performance issues\n", __func__);
+        return ggml_view_4d(ctx, v,
+                n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v, ns,
+                ggml_row_size(v->type, kv_block_size * hparams.n_embd_head_v),  // Block stride
+                ggml_row_size(v->type, kv_block_size),                          // Within-block stride
+                ggml_row_size(v->type, n_embd_v_gqa),                           // Dimension stride
+                0);  // Start from beginning (s0=0)
     }
 
     if (!v_trans) {

@@ -1408,6 +1408,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_madvise  = params.kv_madvise;
     cparams.kv_mlock    = params.kv_mlock;
     cparams.kv_prefetch = params.kv_prefetch;
+    cparams.kv_block_size = params.kv_block_size;
 
     return cparams;
 }

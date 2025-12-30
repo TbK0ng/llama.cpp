@@ -2388,6 +2388,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_madvise                  =*/ false,
         /*.kv_mlock                    =*/ false,
         /*.kv_prefetch                 =*/ false,
+        /*.kv_block_size               =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

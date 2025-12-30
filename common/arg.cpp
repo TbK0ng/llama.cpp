@@ -1898,6 +1898,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_PREFETCH"));
     add_opt(common_arg(
+        {"--kv-block-size"}, "N",
+        string_format(
+            "KV cache block size for tiled layout (experimental)\n"
+            "0 = disabled (default), 64/128/256 recommended for better spatial locality\n"
+            "may improve performance on large context sizes by reducing cache misses (default: %u)",
+            params.kv_block_size
+        ),
+        [](common_params & params, int value) {
+            params.kv_block_size = value;
+            // Set environment variable for llama-kv-cache to read
+            char env_str[32];
+            snprintf(env_str, sizeof(env_str), "%u", value);
+            setenv("LLAMA_KV_BLOCK_SIZE", env_str, 1);
+        }
+    ).set_env("LLAMA_ARG_KV_BLOCK_SIZE"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {

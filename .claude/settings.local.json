@@ -1,7 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(cmake:*)"
+      "Bash(cmake:*)",
+      "Edit",
+      "Read"
     ]
   }
 }

@@ -441,6 +441,7 @@ struct common_params {
     bool     kv_madvise   = false; // use madvise(MADV_HUGEPAGE) for KV cache
     bool     kv_mlock     = false; // use mlock for KV cache (requires increased ulimit)
     bool     kv_prefetch  = false; // prefetch next layer's KV cache data
+    uint32_t kv_block_size = 0;  // KV cache block size for tiled layout (0 = disabled, 64/128/256 recommended)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
