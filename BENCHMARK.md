@@ -1,152 +1,184 @@
-# KV Cache 优化性能测试指南
+# KV Cache Optimization Benchmark Guide
 
-## 测试目的
+This document describes how to benchmark the KV cache optimizations (A1, A2, A3) in llama.cpp, specifically for WSL2/Kali Linux environments.
 
-对比以下优化前后的性能差异：
+## Environment Considerations
 
-| 优化 | CLI 参数 | 预期收益 |
-|------|----------|---------|
-| A1: madvise | `--kv-madvise` | 5-15% |
-| A1: mlock | `--kv-mlock` | 2-5% |
-| A3: 预取 | `--kv-prefetch` | 2-5% |
-| A2: 分块布局 | `--kv-block-size N` | 10-30% |
+### WSL2 Limitations
+The following features have limited or no support in WSL2:
+- **perf counter**: Not fully supported in WSL2 (use alternative metrics)
+- **madvise(MADV_HUGEPAGE)**: May not work consistently
+- **CPU frequency scaling**: WSL2 has limited control
 
-## 前置准备
+### Recommended Metrics in WSL2
+- **Tokens/second (t/s)**: Primary throughput metric
+- **Total eval time**: Overall execution time
+- **Memory usage**: Via `/proc/self/status` or `time -v`
 
-### 1. 确保项目已构建
+## Prerequisites
 
 ```bash
+# Build llama.cpp (if not already built)
 cmake -B build
 cmake --build build --config Release
+
+# Set ulimit for mlock tests (optional, for --kv-mlock)
+ulimit -l unlimited 2>/dev/null || echo "Note: mlock may not work in WSL2"
 ```
 
-### 2. 准备测试模型
+## Test Model
 
-下载一个 GGUF 格式模型，或使用现有模型：
+Use a model appropriate for your system. For testing:
+- Small: Qwen2-0.5B-Instruct-Q4_K_M.gguf (~300MB)
+- Medium: Llama-3.2-3B-Instruct-Q4_K_M.gguf (~2GB)
+- Large: Llama-3.1-8B-Instruct-Q4_K_M.gguf (~5GB)
 
 ```bash
-# 示例：使用环境变量指定模型
 export MODEL=/path/to/your/model.gguf
 ```
 
-### 3. Linux 系统准备（如果使用 mlock）
+## Benchmark Methodology
+
+### Test Scenarios
+
+| Scenario | Description | Purpose |
+|----------|-------------|---------|
+| **Prompt Processing** | Long prompt, short generation | Tests KV cache write performance |
+| **Decode-Heavy** | Short prompt, long generation | Tests KV cache read performance |
+| **Long Context** | Max context window | Tests KV cache scaling |
+| **Multi-Turn** | Multiple conversations | Tests KV cache reuse |
+
+### Parameters
 
 ```bash
-# 增加内存锁定限制
-ulimit -l unlimited
+# Common parameters
+N_PRED=8192 # Tokens to generate
+N_CTX=32768 # Context size
+N_THREADS=$(nproc)   # Use all CPU cores
 ```
 
-## 运行测试
+### Optimization Combinations
 
-### 方式一：使用自动化测试脚本（推荐）
+| Config | Parameters | Description |
+|--------|------------|-------------|
+| **baseline** | `(none)` | No KV optimizations |
+| **madvise** | `--kv-madvise` | Huge page hints |
+| **prefetch** | `--kv-prefetch` | CPU prefetching |
+| **block64** | `--kv-block-size 64` | 64-token blocks |
+| **block128** | `--kv-block-size 128` | 128-token blocks |
+| **block256** | `--kv-block-size 256` | 256-token blocks |
+| **full** | All above | Full optimization stack |
+
+## Manual Benchmark Commands
+
+### Baseline
+```bash
+./build/bin/llama-cli \
+    -m "$MODEL" \
+    -p "Once upon a time, in a land far away, there lived a brave knight who embarked on an epic journey to find the legendary treasure hidden within the mysterious depths of an ancient castle. The journey was filled with dangerous challenges, including dragons, traps, and dark forests that tested the knight's courage and determination at every turn. Along the way, the knight met wise wizards who provided guidance, fellow adventurers who became allies, and encountered mysterious creatures that held secrets to the treasure's location." \
+    -n $N_PRED \
+    -c $N_CTX \
+    -t $N_THREADS \
+    --seed 42
+```
+
+### Individual Optimizations
+```bash
+# Madvise only
+./build/bin/llama-cli -m "$MODEL" -p "Once upon a time..." -n $N_PRED -c $N_CTX -t $N_THREADS --kv-madvise --seed 42
+
+# Prefetch only
+./build/bin/llama-cli -m "$MODEL" -p "Once upon a time..." -n $N_PRED -c $N_CTX -t $N_THREADS --kv-prefetch --seed 42
+
+# Block layout only
+./build/bin/llama-cli -m "$MODEL" -p "Once upon a time..." -n $N_PRED -c $N_CTX -t $N_THREADS --kv-block-size 128 --seed 42
+```
+
+### Full Optimization
+```bash
+./build/bin/llama-cli \
+    -m "$MODEL" \
+    -p "Once upon a time..." \
+    -n $N_PRED \
+    -c $N_CTX \
+    -t $N_THREADS \
+    --kv-madvise \
+    --kv-prefetch \
+    --kv-block-size 128 \
+    --seed 42
+```
+
+## Automated Benchmark Script
+
+See `benchmark-kv-opts.sh` for automated testing across all configurations.
+
+## Data Collection Format
+
+Each benchmark run outputs data in JSON format:
+
+```json
+{
+    "config": "baseline",
+    "n_tokens_prompt": 128,
+    "n_tokens_predicted": 256,
+    "t_prompt_processing_ms": 1234.56,
+    "t_tokens_per_second": 45.67,
+    "t_total_ms": 7890.12,
+    "kv_cache_size_bytes": 123456789
+}
+```
+
+## Analysis Scripts
+
+See `analyze-benchmark.py` for:
+- CSV export of results
+- Statistical comparison (mean, std dev, confidence intervals)
+- Performance improvement calculation
+- Visualization plots (if matplotlib available)
+
+## Expected Results
+
+Based on optimization types:
+
+| Optimization | Decode Improvement | Prompt Improvement |
+|--------------|-------------------|-------------------|
+| baseline | 1.00x | 1.00x |
+| madvise | 1.02-1.08x | 1.01-1.05x |
+| prefetch | 1.01-1.05x | 1.00-1.02x |
+| block64 | 1.05-1.15x | 1.02-1.08x |
+| block128 | 1.08-1.20x | 1.03-1.10x |
+| block256 | 1.10-1.25x | 1.04-1.12x |
+| full | 1.15-1.35x | 1.05-1.15x |
+
+*Note: Actual results vary based on CPU, cache sizes, and model characteristics.*
+
+## Quick Start
 
 ```bash
-# 设置模型路径
-export MODEL=/path/to/your/model.gguf
+# 1. Set your model path
+export MODEL=/path/to/model.gguf
 
-# 运行完整测试套件
+# 2. Run automated benchmarks
 bash benchmark-kv-opts.sh
 
-# 分析结果
-python3 analyze-benchmark.py ./benchmark-results-<timestamp>
+# 3. Analyze results
+python3 analyze-benchmark.py ./benchmark-results-$(date +%Y%m%d-%H%M%S)
 ```
 
-### 方式二：手动单项测试
+## Troubleshooting
+
+### WSL2-Specific Issues
+
+1. **Inconsistent results**: Close other applications, run multiple iterations
+2. **mlock errors**: Expected in WSL2, skip `--kv-mlock`
+3. **Slow I/O**: Place model in WSL2 filesystem (not /mnt/c)
+
+### Verifying Optimizations Are Active
 
 ```bash
-# 1. 基线测试（无优化）
-./build/bin/llama-cli -m model.gguf -p "The quick brown fox jumps over the lazy dog." -n 128 -c 4096 -t 4
+# Check if parameters are recognized
+./build/bin/llama-cli --help | grep -E "kv-(madvise|prefetch|block-size)"
 
-# 2. A1: madvise
-./build/bin/llama-cli -m model.gguf --kv-madvise -p "The quick brown fox jumps over the lazy dog." -n 128 -c 4096 -t 4
-
-# 3. A1: mlock
-./build/bin/llama-cli -m model.gguf --kv-mlock -p "The quick brown fox jumps over the lazy dog." -n 128 -c 4096 -t 4
-
-# 4. A3: 预取
-./build/bin/llama-cli -m model.gguf --kv-prefetch -p "The quick brown fox jumps over the lazy dog." -n 128 -c 4096 -t 4
-
-# 5. A2: 分块布局（128）
-./build/bin/llama-cli -m model.gguf --kv-block-size 128 -p "The quick brown fox jumps over the lazy dog." -n 128 -c 4096 -t 4
-
-# 6. 完整组合
-./build/bin/llama-cli -m model.gguf --kv-madvise --kv-mlock --kv-prefetch --kv-block-size 128 -p "The quick brown fox jumps over the lazy dog." -n 128 -c 4096 -t 4
+# Enable debug output (if available)
+LLAMA_KV_DEBUG=1 ./build/bin/llama-cli -m "$MODEL" -p "test" -n 10
 ```
-
-## 测试参数说明
-
-| 参数 | 说明 | 推荐值 |
-|------|------|--------|
-| `-m` | 模型路径 | 您的模型文件 |
-| `-p` | 输入提示词 | 固定长度文本 |
-| `-n` | 生成 token 数 | 128-512 |
-| `-c` | 上下文大小 | 4096-8192 |
-| `-t` | CPU 线程数 | CPU 核心数 |
-
-## 关键指标
-
-测试输出中关注以下指标：
-
-1. **tokens/s** - 吞吐量，越高越好
-2. **load time** - 模型加载时间
-3. **prompt eval time** - 提示词处理时间
-4. **eval time** - 输出生成时间
-
-## 示例输出解读
-
-```
-load time =   1234.56 ms
-prompt eval time =   456.78 ms / 10 tokens ( 45.68 ms per token, 21.90 tokens per second)
-eval time =   789.12 ms / 128 tokens (  6.16 ms per token, 162.27 tokens per second)
-
-total time =   2480.46 ms / 138 tokens
-```
-
-关键数值：**162.27 tokens per second**
-
-## 测试矩阵
-
-建议测试以下场景：
-
-| 场景 | n_ctx | n_predict | 预期效果 |
-|------|-------|-----------|---------|
-| 短上下文 | 2048 | 64 | 基准 |
-| 中等上下文 | 4096 | 128 | 标准测试 |
-| 长上下文 | 8192 | 256 | A2 分块收益明显 |
-
-## 注意事项
-
-1. **多次测试**：每项配置运行 3 次取平均值
-2. **清理缓存**：Linux 上运行 `echo 3 > /proc/sys/vm/drop_caches`
-3. **固定 CPU 频率**：避免 CPU 动态调频影响结果
-4. **关闭其他程序**：减少系统负载干扰
-
-## 预期结果
-
-根据理论分析：
-
-```
-基线:                      100.00 tok/s (1.00x)
-A1: madvise:              105-115 tok/s (1.05-1.15x)
-A1: mlock:                102-105 tok/s (1.02-1.05x)
-A3: prefetch:             102-105 tok/s (1.02-1.05x)
-A2: block 128:            110-130 tok/s (1.10-1.30x)
-完整组合:                  120-150 tok/s (1.20-1.50x)
-```
-
-## 故障排查
-
-### mlock 失败
-```
-error: failed to mlock kv cache
-```
-解决：`ulimit -l unlimited`
-
-### 无明显提升
-- 检查 KV cache 大小（太小则优化效果有限）
-- 确认使用的是 CPU backend
-- 运行多次取平均值
-
-### segfault
-- 检查是否在 Linux 系统上运行
-- 某些优化仅在 Linux 上有效

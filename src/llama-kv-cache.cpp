@@ -1204,14 +1204,25 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
                     __func__, sinfo.s0);
         }
 
-        // For block layout, create a view that spans the requested n_kv tokens
-        // With [n_embd, block_size, n_blocks, n_stream], tokens within each block are contiguous
-        // We need to map [head, token_idx, block_idx, stream] to the actual tensor dimensions
-        return ggml_view_4d(ctx, k,
+        // IMPORTANT: We cannot create a direct 4D view on the block-linear layout because
+        // tokens are not contiguous across block boundaries. Instead, we:
+        // 1. Reshape 4D [n_embd, block_size, n_blocks, n_stream] to 2D [n_embd, block_size * n_blocks]
+        // 2. Create a 4D view on the reshaped tensor
+        //
+        // The reshape creates a new tensor with contiguous row stride, which allows
+        // the 4D view to correctly access tokens that span multiple blocks.
+        //
+        // Reshape: [n_embd, block_size, n_blocks, n_stream] -> [n_embd, block_size * n_blocks]
+        // This preserves the underlying memory layout but changes the stride array.
+        ggml_tensor * k_2d = ggml_reshape_2d(ctx, k, n_embd_k_gqa, k->ne[1] * k->ne[2]);
+
+        // Now create a 4D view on the reshaped tensor
+        // The reshaped tensor has stride nb[1] = n_embd * type_size, making rows appear contiguous
+        return ggml_view_4d(ctx, k_2d,
                 hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
-                ggml_row_size(k->type, hparams.n_embd_head_k),           // nb[0]: stride for embedding
-                ggml_row_size(k->type, n_embd_k_gqa),                   // nb[1]: stride for head (across block_size)
-                ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),   // nb[2]: stride for token (across n_blocks)
+                ggml_row_size(k->type, hparams.n_embd_head_k),           // nb[0]: stride for embedding dimension
+                ggml_row_size(k->type, n_embd_k_gqa),                   // nb[1]: stride for head dimension
+                ggml_row_size(k->type, n_embd_k_gqa),                   // nb[2]: stride for token (now contiguous!)
                 0);  // Start from beginning (s0=0)
     }
 
@@ -1270,26 +1281,39 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                     __func__, sinfo.s0);
         }
 
+        // IMPORTANT: Same as get_k(), we need to reshape before creating the view
+        // because tokens are not contiguous across block boundaries.
+        //
+        // Reshape: [n_embd, block_size, n_blocks, n_stream] -> [n_embd, block_size * n_blocks]
+        ggml_tensor * v_2d = ggml_reshape_2d(ctx, v, n_embd_v_gqa, v->ne[1] * v->ne[2]);
+
         if (!v_trans) {
             // note: v->nb[1] <= v->nb[2]
-            // With [n_embd, block_size, n_blocks, n_stream], tokens within each block are contiguous
-            return ggml_view_4d(ctx, v,
+            // Create 4D view on the reshaped tensor
+            // The reshaped tensor has stride nb[1] = n_embd * type_size, making rows appear contiguous
+            return ggml_view_4d(ctx, v_2d,
                     hparams.n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
-                    ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for embedding
-                    ggml_row_size(v->type, n_embd_v_gqa),                   // nb[1]: stride for head (across block_size)
-                    ggml_row_size(v->type, n_embd_v_gqa * kv_block_size),   // nb[2]: stride for token (across n_blocks)
+                    ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for embedding dimension
+                    ggml_row_size(v->type, n_embd_v_gqa),                   // nb[1]: stride for head dimension
+                    ggml_row_size(v->type, n_embd_v_gqa),                   // nb[2]: stride for token (now contiguous!)
                     0);  // Start from beginning (s0=0)
         }
 
         // note: v->nb[1] > v->nb[2]
-        // For transposed V cache in block layout, we need a different view
-        // This is more complex and may not be well-supported in block layout mode
-        LLAMA_LOG_WARN("%s: transposed V cache with block layout may have performance issues\n", __func__);
-        return ggml_view_4d(ctx, v,
+        // For transposed V cache with block layout
+        // The view dimensions are [n_kv, n_head_kv, n_embd_head_v, ns]
+        // which is different from the non-transposed case
+        //
+        // After reshape, the stride calculation for transposed view is:
+        // - nb[0] (n_kv dimension) = n_embd_head_v * type_size
+        // - nb[1] (n_head_kv dimension) = n_embd_v_gqa * type_size
+        // - nb[2] (n_embd_head_v dimension) = n_embd_v_gqa * type_size
+        LLAMA_LOG_WARN("%s: transposed V cache with block layout - using reshaped view\n", __func__);
+        return ggml_view_4d(ctx, v_2d,
                 n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v, ns,
-                ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for embedding
-                ggml_row_size(v->type, hparams.n_embd_head_v * kv_block_size),  // nb[1]: stride for head
-                ggml_row_size(v->type, n_embd_v_gqa),                       // nb[2]: stride for token
+                ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for n_kv (token) dimension
+                ggml_row_size(v->type, n_embd_v_gqa),                   // nb[1]: stride for n_head_kv dimension
+                ggml_row_size(v->type, n_embd_v_gqa),                   // nb[2]: stride for n_embd_head_v dimension
                 0);  // Start from beginning (s0=0)
     }
 

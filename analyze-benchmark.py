@@ -1,256 +1,356 @@
 #!/usr/bin/env python3
 """
-llama.cpp KV Cache 优化结果分析脚本
-解析基准测试结果并生成对比图表
+llama.cpp KV Cache Optimization Benchmark Analysis Script
+
+Analyzes benchmark results from benchmark-kv-opts.sh and generates:
+- CSV export
+- Statistical summary (mean, std dev, min, max)
+- Performance improvement calculations
+- Optional visualization plots
 """
 
-import re
+import argparse
+import json
+import csv
 import os
 import sys
 from pathlib import Path
+from typing import Dict, List, Any
+from statistics import mean, stdev
 from collections import defaultdict
 
-try:
-    import matplotlib.pyplot as plt
-    import matplotlib
-    matplotlib.use('Agg')  # 非交互式后端
-    HAS_MATPLOTLIB = True
-except ImportError:
-    HAS_MATPLOTLIB = False
-    print("警告: matplotlib 未安装，将跳过图表生成")
 
-
-def parse_result_file(filepath):
-    """解析单个测试结果文件"""
-    data = {
-        'tokens_per_sec': [],
-        'load_time_ms': [],
-        'prompt_eval_ms': [],
-        'output_gen_ms': []
-    }
-
-    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-        content = f.read()
-
-    # 提取 tokens/s
-    tps_matches = re.findall(r'(\d+\.\d+)\s*tokens/s', content)
-    for match in tps_matches:
-        data['tokens_per_sec'].append(float(match))
-
-    # 提取 load time
-    load_matches = re.findall(r'load time\s*=\s*(\d+\.\d+)\s*ms', content)
-    for match in load_matches:
-        data['load_time_ms'].append(float(match))
-
-    # 提取 prompt eval time
-    prompt_matches = re.findall(r'prompt eval time\s*=\s*(\d+\.\d+)\s*ms\s*/\s*(\d+)\s*tokens', content)
-    for match in prompt_matches:
-        data['prompt_eval_ms'].append(float(match[0]))
-
-    # 提取 output generation time
-    output_matches = re.findall(r'eval time\s*=\s*(\d+\.\d+)\s*ms\s*/\s*(\d+)\s*tokens', content)
-    for match in output_matches:
-        data['output_gen_ms'].append(float(match[0]))
-
-    return data
-
-
-def calculate_metrics(data):
-    """计算平均指标"""
-    if not data['tokens_per_sec']:
-        return None
-
-    return {
-        'avg_tps': sum(data['tokens_per_sec']) / len(data['tokens_per_sec']),
-        'max_tps': max(data['tokens_per_sec']),
-        'min_tps': min(data['tokens_per_sec']),
-        'avg_load_ms': sum(data['load_time_ms']) / len(data['load_time_ms']) if data['load_time_ms'] else 0,
-        'avg_prompt_ms': sum(data['prompt_eval_ms']) / len(data['prompt_eval_ms']) if data['prompt_eval_ms'] else 0,
-        'avg_output_ms': sum(data['output_gen_ms']) / len(data['output_gen_ms']) if data['output_gen_ms'] else 0,
-    }
-
-
-def parse_all_results(result_dir):
-    """解析所有测试结果"""
-    results = {}
-
-    for filename in os.listdir(result_dir):
-        if not filename.endswith('.txt'):
-            continue
-
-        test_name = filename.replace('.txt', '')
-        filepath = os.path.join(result_dir, filename)
-        data = parse_result_file(filepath)
-        metrics = calculate_metrics(data)
-
-        if metrics:
-            results[test_name] = metrics
-
+def load_results(directory: str) -> List[Dict[str, Any]]:
+    """Load all JSON result files from directory."""
+    results = []
+    path = Path(directory)
+    for json_file in sorted(path.glob("*.json")):
+        with open(json_file, 'r') as f:
+            try:
+                data = json.load(f)
+                if isinstance(data, list):
+                    results.extend(data)
+                else:
+                    results.append(data)
+            except json.JSONDecodeError as e:
+                print(f"Warning: Could not parse {json_file}: {e}", file=sys.stderr)
     return results
 
 
-def generate_comparison_report(results, output_dir):
-    """生成对比报告"""
-    report_file = os.path.join(output_dir, 'comparison_report.txt')
-
-    with open(report_file, 'w', encoding='utf-8') as f:
-        f.write("=" * 80 + "\n")
-        f.write("llama.cpp KV Cache 优化性能对比报告\n")
-        f.write("=" * 80 + "\n\n")
-
-        # 按 tokens/s 排序
-        sorted_results = sorted(results.items(), key=lambda x: x[1]['avg_tps'], reverse=True)
-
-        f.write(f"{'测试名称':<40} | {'吞吐量':>10} | {'加速比':>8} | {'加载时间':>10}\n")
-        f.write("-" * 80 + "\n")
-
-        baseline_tps = None
-        for name, metrics in sorted_results:
-            if 'baseline' in name:
-                baseline_tps = metrics['avg_tps']
-                speedup = 1.0
-            elif baseline_tps:
-                speedup = metrics['avg_tps'] / baseline_tps
-            else:
-                speedup = 1.0
-
-            f.write(f"{name:<40} | {metrics['avg_tps']:>9.2f} | {speedup:>7.2%} | {metrics['avg_load_ms']:>9.2f}\n")
-
-        f.write("\n" + "=" * 80 + "\n")
-
-        # 分项分析
-        baseline = results.get('baseline')
-        if baseline:
-            f.write("\n## 单项优化效果分析\n\n")
-
-            analyses = [
-                ('A1: madvise', 'a1_madvise', '大页优化'),
-                ('A1: mlock', 'a1_mlock', '内存锁定'),
-                ('A1: madvise+mlock', 'a1_both', '大页+锁定'),
-                ('A3: 预取', 'a3_prefetch', '预取优化'),
-                ('A2: block 64', 'a2_block_64', '分块布局(64)'),
-                ('A2: block 128', 'a2_block_128', '分块布局(128)'),
-                ('A2: block 256', 'a2_block_256', '分块布局(256)'),
-            ]
-
-            for title, key, desc in analyses:
-                if key in results:
-                    r = results[key]
-                    tps_improve = (r['avg_tps'] - baseline['avg_tps']) / baseline['avg_tps'] * 100
-                    load_improve = (baseline['avg_load_ms'] - r['avg_load_ms']) / baseline['avg_load_ms'] * 100 if baseline['avg_load_ms'] > 0 else 0
-
-                    f.write(f"{title} ({desc}):\n")
-                    f.write(f"  吞吐量: {baseline['avg_tps']:.2f} -> {r['avg_tps']:.2f} tok/s ({tps_improve:+.2f}%)\n")
-                    if load_improve != 0:
-                        f.write(f"  加载时间: {baseline['avg_load_ms']:.2f} -> {r['avg_load_ms']:.2f} ms ({load_improve:+.2f}%)\n")
-                    f.write("\n")
-
-        # 组合优化分析
-        f.write("\n## 组合优化效果分析\n\n")
-        combo_tests = [
-            ('madvise+prefetch', 'comb_madvise_prefetch'),
-            ('除 mlock 外所有', 'comb_all_except_mlock'),
-            ('完整组合', 'comb_all'),
-        ]
-
-        for title, key in combo_tests:
-            if key in results and baseline:
-                r = results[key]
-                tps_improve = (r['avg_tps'] - baseline['avg_tps']) / baseline['avg_tps'] * 100
-                f.write(f"{title}:\n")
-                f.write(f"  吞吐量: {baseline['avg_tps']:.2f} -> {r['avg_tps']:.2f} tok/s ({tps_improve:+.2f}%)\n")
-                f.write("\n")
-
-    print(f"报告已保存到: {report_file}")
-    return report_file
+def group_by_config(results: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Group results by configuration name."""
+    grouped = defaultdict(list)
+    for r in results:
+        config = r.get('config', 'unknown')
+        grouped[config].append(r)
+    return grouped
 
 
-def generate_charts(results, output_dir):
-    """生成对比图表"""
-    if not HAS_MATPLOTLIB:
-        print("跳过图表生成（matplotlib 未安装）")
+def calculate_stats(values: List[float]) -> Dict[str, float]:
+    """Calculate statistics for a list of values."""
+    if not values:
+        return {'mean': 0, 'std': 0, 'min': 0, 'max': 0, 'count': 0}
+    return {
+        'mean': mean(values),
+        'std': stdev(values) if len(values) > 1 else 0,
+        'min': min(values),
+        'max': max(values),
+        'count': len(values)
+    }
+
+
+def compare_to_baseline(grouped: Dict[str, List[Dict[str, Any]]],
+                        metric: str = 't_tokens_per_second') -> Dict[str, Dict[str, float]]:
+    """Calculate improvement relative to baseline."""
+    if 'baseline' not in grouped:
+        return {}
+
+    baseline_values = [r.get(metric, 0) for r in grouped['baseline'] if r.get(metric, 0) > 0]
+    if not baseline_values:
+        return {}
+
+    baseline_mean = mean(baseline_values)
+
+    improvements = {}
+    for config, runs in grouped.items():
+        if config == 'baseline':
+            improvements[config] = {'ratio': 1.0, 'improvement_percent': 0.0}
+            continue
+
+        values = [r.get(metric, 0) for r in runs if r.get(metric, 0) > 0]
+        if values:
+            config_mean = mean(values)
+            improvements[config] = {
+                'ratio': config_mean / baseline_mean,
+                'improvement_percent': ((config_mean / baseline_mean) - 1.0) * 100
+            }
+
+    return improvements
+
+
+def print_summary(grouped: Dict[str, List[Dict[str, Any]]],
+                  improvements: Dict[str, Dict[str, float]]):
+    """Print summary table."""
+    print("\n" + "=" * 100)
+    print("KV CACHE OPTIMIZATION BENCHMARK SUMMARY")
+    print("=" * 100)
+
+    # Define config order
+    config_order = ['baseline', 'madvise', 'prefetch', 'block64', 'block128', 'block256', 'full']
+
+    print(f"\n{'Config':<15} | {'t/s (mean)':<12} | {'t/s (std)':<12} | {'Speedup':<10} | {'Improvement':<12}")
+    print("-" * 100)
+
+    for config in config_order:
+        if config not in grouped:
+            continue
+        runs = grouped[config]
+        tps_values = [r.get('t_tokens_per_second', 0) for r in runs if r.get('t_tokens_per_second', 0) > 0]
+        if not tps_values:
+            continue
+
+        stats = calculate_stats(tps_values)
+        improvement = improvements.get(config, {})
+
+        speedup = improvement.get('ratio', 0)
+        imp_pct = improvement.get('improvement_percent', 0)
+
+        print(f"{config:<15} | {stats['mean']:>10.2f} | {stats['std']:>10.2f} | "
+              f"{speedup:>8.2f}x | {imp_pct:>+10.1f}%")
+
+    print("=" * 100)
+
+
+def print_detailed_stats(grouped: Dict[str, List[Dict[str, Any]]]):
+    """Print detailed statistics for each configuration."""
+    print("\n" + "=" * 120)
+    print("DETAILED STATISTICS")
+    print("=" * 120)
+
+    metrics = [
+        ('t_prompt_processing_ms', 'Prompt Processing (ms)', 'lower'),
+        ('t_tokens_per_second', 'Tokens/Second', 'higher'),
+        ('t_total_ms', 'Total Time (ms)', 'lower'),
+    ]
+
+    for config, runs in sorted(grouped.items()):
+        print(f"\n--- {config.upper()} (n={len(runs)}) ---")
+
+        for key, label, preference in metrics:
+            values = [r.get(key, 0) for r in runs if r.get(key, 0) > 0]
+            if not values:
+                continue
+
+            stats = calculate_stats(values)
+            direction_arrow = "↑" if preference == "higher" else "↓"
+
+            print(f"  {label:<25}: mean={stats['mean']:>8.2f}, "
+                  f"std={stats['std']:>8.2f}, min={stats['min']:>8.2f}, max={stats['max']:>8.2f} {direction_arrow}")
+
+
+def export_csv(grouped: Dict[str, List[Dict[str, Any]]],
+               improvements: Dict[str, Dict[str, float]],
+               output_path: str):
+    """Export results to CSV file."""
+    with open(output_path, 'w', newline='') as f:
+        writer = csv.writer(f)
+
+        # Summary CSV
+        writer.writerow(['config', 't/s_mean', 't/s_std', 't/s_min', 't/s_max', 'n_runs',
+                        'speedup_ratio', 'improvement_percent'])
+
+        config_order = ['baseline', 'madvise', 'prefetch', 'block64', 'block128', 'block256', 'full']
+
+        for config in config_order:
+            if config not in grouped:
+                continue
+            runs = grouped[config]
+            tps_values = [r.get('t_tokens_per_second', 0) for r in runs if r.get('t_tokens_per_second', 0) > 0]
+            if not tps_values:
+                continue
+
+            stats = calculate_stats(tps_values)
+            improvement = improvements.get(config, {})
+
+            writer.writerow([
+                config,
+                f"{stats['mean']:.4f}",
+                f"{stats['std']:.4f}",
+                f"{stats['min']:.4f}",
+                f"{stats['max']:.4f}",
+                stats['count'],
+                f"{improvement.get('ratio', 0):.4f}",
+                f"{improvement.get('improvement_percent', 0):.2f}"
+            ])
+
+    print(f"\nCSV summary exported to: {output_path}")
+
+
+def export_raw_csv(results: List[Dict[str, Any]], output_path: str):
+    """Export raw results to CSV file."""
+    if not results:
         return
 
-    # 按 tokens/s 排序
-    sorted_results = sorted(results.items(), key=lambda x: x[1]['avg_tps'])
+    with open(output_path, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=sorted(results[0].keys()))
+        writer.writeheader()
+        writer.writerows(results)
 
-    names = [r[0] for r in sorted_results]
-    tps_values = [r[1]['avg_tps'] for r in sorted_results]
+    print(f"Raw data exported to: {output_path}")
 
-    # 设置中文字体
-    plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Arial']
-    plt.rcParams['axes.unicode_minus'] = False
 
-    # 图1: 吞吐量对比柱状图
-    fig, ax = plt.subplots(figsize=(12, 6))
-    bars = ax.barh(names, tps_values)
+def generate_plots(grouped: Dict[str, List[Dict[str, Any]]],
+                   output_dir: str):
+    """Generate visualization plots (requires matplotlib)."""
+    try:
+        import matplotlib.pyplot as plt
+        import numpy as np
+    except ImportError:
+        print("\nNote: matplotlib not available. Skipping plots.")
+        print("Install with: pip install matplotlib numpy")
+        return
 
-    # 标记 baseline
-    for i, name in enumerate(names):
-        if 'baseline' in name:
-            bars[i].set_color('gray')
+    config_order = ['baseline', 'madvise', 'prefetch', 'block64', 'block128', 'block256', 'full']
 
-    ax.set_xlabel('Tokens per Second')
-    ax.set_title('KV Cache Optimization: Throughput Comparison')
-    ax.grid(axis='x', alpha=0.3)
+    # Prepare data
+    configs = []
+    means = []
+    stds = []
+
+    for config in config_order:
+        if config not in grouped:
+            continue
+        runs = grouped[config]
+        tps_values = [r.get('t_tokens_per_second', 0) for r in runs if r.get('t_tokens_per_second', 0) > 0]
+        if tps_values:
+            configs.append(config)
+            means.append(mean(tps_values))
+            stds.append(stdev(tps_values) if len(tps_values) > 1 else 0)
+
+    if not configs:
+        return
+
+    # Create figure
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+
+    # Bar plot with error bars
+    x_pos = np.arange(len(configs))
+    bars = ax1.bar(x_pos, means, yerr=stds, capsize=5, alpha=0.7,
+                   color=['#333333', '#4477aa', '#66ccee', '#228833',
+                          '#ccbb44', '#ee6677', '#aa3377'])
+    ax1.set_xlabel('Configuration')
+    ax1.set_ylabel('Tokens/Second')
+    ax1.set_title('KV Cache Optimization Performance')
+    ax1.set_xticks(x_pos)
+    ax1.set_xticklabels(configs, rotation=45, ha='right')
+    ax1.grid(axis='y', alpha=0.3)
+
+    # Add value labels on bars
+    for i, (bar, m) in enumerate(zip(bars, means)):
+        ax1.text(bar.get_x() + bar.get_width()/2, bar.get_height() + max(stds)*0.1,
+                f'{m:.1f}', ha='center', va='bottom', fontsize=9)
+
+    # Speedup plot (relative to baseline)
+    if len(means) > 0:
+        baseline = means[0] if configs[0] == 'baseline' else means[config_order.index('baseline')] if 'baseline' in configs else None
+        if baseline:
+            speedups = [m / baseline for m in means]
+            bars2 = ax2.bar(x_pos, speedups, alpha=0.7,
+                           color=['#333333', '#4477aa', '#66ccee', '#228833',
+                                  '#ccbb44', '#ee6677', '#aa3377'])
+            ax2.set_xlabel('Configuration')
+            ax2.set_ylabel('Speedup (x)')
+            ax2.set_title('Performance Improvement vs Baseline')
+            ax2.set_xticks(x_pos)
+            ax2.set_xticklabels(configs, rotation=45, ha='right')
+            ax2.grid(axis='y', alpha=0.3)
+            ax2.axhline(y=1.0, color='r', linestyle='--', alpha=0.5)
+
+            # Add value labels
+            for bar, s in zip(bars2, speedups):
+                ax2.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.02,
+                        f'{s:.2f}x', ha='center', va='bottom', fontsize=9)
 
     plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, 'throughput_comparison.png'), dpi=150)
-    plt.close()
 
-    # 图2: 加速比对比
-    baseline_tps = results.get('baseline', {}).get('avg_tps')
-    if baseline_tps:
-        speedups = [r[1]['avg_tps'] / baseline_tps for r in sorted_results]
-        speedup_names = [f"{r[0]} ({r[1]['avg_tps'] / baseline_tps:.2%})" for r in sorted_results]
-
-        fig, ax = plt.subplots(figsize=(12, 6))
-        colors = ['green' if s > 1.05 else 'gray' if s >= 0.95 else 'red' for s in speedups]
-
-        ax.barh(speedup_names, speedups, color=colors)
-        ax.axvline(x=1.0, color='black', linestyle='--', linewidth=1, label='Baseline')
-        ax.set_xlabel('Speedup Ratio')
-        ax.set_title('KV Cache Optimization: Speedup Comparison')
-        ax.legend()
-        ax.grid(axis='x', alpha=0.3)
-
-        plt.tight_layout()
-        plt.savefig(os.path.join(output_dir, 'speedup_comparison.png'), dpi=150)
-        plt.close()
-
-    print(f"图表已保存到: {output_dir}/")
+    output_path = os.path.join(output_dir, 'benchmark_plots.png')
+    plt.savefig(output_path, dpi=150)
+    print(f"Plots saved to: {output_path}")
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("用法: python3 analyze-benchmark.py <result_dir>")
-        print("示例: python3 analyze-benchmark.py ./benchmark-results-20251230-120000")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description='Analyze llama.cpp KV cache optimization benchmark results'
+    )
+    parser.add_argument(
+        'directory',
+        help='Directory containing benchmark result JSON files'
+    )
+    parser.add_argument(
+        '--csv',
+        action='store_true',
+        help='Export results to CSV'
+    )
+    parser.add_argument(
+        '--raw-csv',
+        action='store_true',
+        help='Export raw results to CSV'
+    )
+    parser.add_argument(
+        '--plots',
+        action='store_true',
+        help='Generate visualization plots (requires matplotlib)'
+    )
+    parser.add_argument(
+        '--detailed',
+        action='store_true',
+        help='Show detailed statistics'
+    )
+    parser.add_argument(
+        '--output-dir',
+        default=None,
+        help='Output directory for CSV and plots (default: input directory)'
+    )
 
-    result_dir = sys.argv[1]
+    args = parser.parse_args()
 
-    if not os.path.isdir(result_dir):
-        print(f"错误: 不是有效的目录: {result_dir}")
-        sys.exit(1)
-
-    print(f"分析结果目录: {result_dir}")
-
-    # 解析结果
-    results = parse_all_results(result_dir)
-
+    # Load results
+    results = load_results(args.directory)
     if not results:
-        print("错误: 未找到有效的测试结果")
+        print(f"Error: No valid JSON results found in {args.directory}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"解析到 {len(results)} 个测试结果")
+    print(f"Loaded {len(results)} result(s)")
 
-    # 生成报告
-    generate_comparison_report(results, result_dir)
+    # Group by config
+    grouped = group_by_config(results)
 
-    # 生成图表
-    generate_charts(results, result_dir)
+    # Calculate improvements
+    improvements = compare_to_baseline(grouped)
 
-    print("\n分析完成！")
+    # Print summary
+    print_summary(grouped, improvements)
+
+    # Print detailed stats if requested
+    if args.detailed:
+        print_detailed_stats(grouped)
+
+    # Export CSV if requested
+    output_dir = args.output_dir if args.output_dir else args.directory
+
+    if args.csv:
+        csv_path = os.path.join(output_dir, 'benchmark_summary.csv')
+        export_csv(grouped, improvements, csv_path)
+
+    if args.raw_csv:
+        raw_csv_path = os.path.join(output_dir, 'benchmark_raw.csv')
+        export_raw_csv(results, raw_csv_path)
+
+    # Generate plots if requested
+    if args.plots:
+        generate_plots(grouped, output_dir)
+
+    print("\nAnalysis complete!")
 
 
 if __name__ == '__main__':

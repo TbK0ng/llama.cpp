@@ -1,144 +1,306 @@
 #!/bin/bash
-# llama.cpp KV Cache 优化性能测试脚本
-# 用于对比 A1、A2、A3 优化前后的性能差异
+# llama.cpp KV Cache Optimization Benchmark Script
+# Run this script to benchmark different KV cache optimization configurations
 
 set -e
 
-# 配置参数
-MODEL="${MODEL:-./model.gguf}"  # 模型路径
-PROMPT="${PROMPT:-"The quick brown fox jumps over the lazy dog. Explain this sentence in detail."}"
-N_PREDICT="${N_PREDICT:-128}"   # 生成 token 数
-N_CTX="${N_CTX:-4096}"          # 上下文大小
-THREADS="${THREADS:-4}"         # CPU 线程数
-REPEAT="${REPEAT:-3}"           # 重复测试次数
+# ============================================================================
+# Configuration
+# ============================================================================
 
-# 结果文件
-RESULT_DIR="./benchmark-results-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$RESULT_DIR"
+# Model path - set via environment variable or modify here
+MODEL="${MODEL:-}"
 
-echo "===================================="
-echo "llama.cpp KV Cache 优化性能测试"
-echo "===================================="
-echo "模型: $MODEL"
-echo "Prompt: $PROMPT"
-echo "生成 tokens: $N_PREDICT"
-echo "上下文大小: $N_CTX"
-echo "线程数: $THREADS"
-echo "重复次数: $REPEAT"
-echo "结果目录: $RESULT_DIR"
-echo "===================================="
-echo
+# Output directory
+TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+RESULTS_DIR="./benchmark-results-${TIMESTAMP}"
+mkdir -p "$RESULTS_DIR"
 
-# 检查模型文件
-if [ ! -f "$MODEL" ]; then
-    echo "错误: 模型文件不存在: $MODEL"
-    echo "请设置 MODEL 环境变量，如: MODEL=/path/to/model.gguf $0"
+# Benchmark parameters
+N_PRED="${N_PRED:-4096}"           # Tokens to generate
+N_CTX="${N_CTX:-32768}"            # Context size
+N_THREADS="${N_THREADS:-$(nproc)}" # CPU threads
+N_ITERATIONS="${N_ITERATIONS:-3}" # Iterations per config
+
+# Prompt for testing (medium length ~120 tokens)
+PROMPT="Once upon a time, in a land far away, there lived a brave knight who embarked on an epic journey to find the legendary treasure hidden within the mysterious depths of an ancient castle. The journey was filled with dangerous challenges, including dragons, traps, and dark forests that tested the knight's courage and determination at every turn."
+
+# Binary path
+BINARY="./build/bin/llama-cli"
+
+# ============================================================================
+# Functions
+# ============================================================================
+
+log() {
+    echo "[$(date '+%H:%M:%S')] $*"
+}
+
+error() {
+    echo "[$(date '+%H:%M:%S')] ERROR: $*" >&2
     exit 1
-fi
+}
 
-# 检查构建文件
-if [ ! -f "./build/bin/llama-cli" ]; then
-    echo "错误: llama-cli 未找到，请先构建项目"
-    exit 1
-fi
+check_dependencies() {
+    log "Checking dependencies..."
 
-# 基础测试函数
+    if [ ! -f "$BINARY" ]; then
+        error "Binary not found: $BINARY. Run 'cmake --build build --config Release' first."
+    fi
+
+    if [ -z "$MODEL" ]; then
+        error "MODEL not set. Export MODEL=/path/to/model.gguf"
+    fi
+
+    if [ ! -f "$MODEL" ]; then
+        error "Model file not found: $MODEL"
+    fi
+
+    # Check if jq is available for parsing (optional)
+    if command -v jq >/dev/null 2>&1; then
+        HAS_JQ=1
+    else
+        HAS_JQ=0
+        log "Note: jq not found. Using basic text parsing."
+    fi
+
+    log "Dependencies OK. Binary: $BINARY, Model: $MODEL"
+}
+
 run_benchmark() {
-    local name="$1"
-    local args="$2"
-    local result_file="$RESULT_DIR/${name}.txt"
+    local config_name="$1"
+    local extra_args="$2"
+    local iteration="$3"
 
-    echo "------------------------------------"
-    echo "测试: $name"
-    echo "参数: $args"
-    echo "------------------------------------"
+    local output_file="${RESULTS_DIR}/${config_name}_iter${iteration}.txt"
+    local json_file="${RESULTS_DIR}/${config_name}_iter${iteration}.json"
 
-    # 清理缓存（Linux）
-    if command -v sync &> /dev/null; then
-        sync
+    log "Running: $config_name (iteration $iteration/$N_ITERATIONS)"
+
+    # Run llama-cli with timeout and capture output
+    # We parse the output to extract metrics
+    local start_time=$(date +%s.%N)
+
+    $BINARY \
+        -m "$MODEL" \
+        -p "$PROMPT" \
+        -n "$N_PRED" \
+        -c "$N_CTX" \
+        -t "$N_THREADS" \
+        $extra_args \
+        --seed 42 \
+        --show-timings \
+        --color off \
+        -st \
+        2>&1 | tee "$output_file"
+
+    local end_time=$(date +%s.%N)
+    local total_time=$(awk "BEGIN {print $end_time - $start_time}")
+
+    # Parse metrics from output
+    # llama-cli output format (new):
+    # "[ Prompt: 1272.1 t/s | Generation: 23.3 t/s ]"
+    # Old format also supported for compatibility:
+    # "prompt eval time = 123.45 ms / 123.45 tokens per second / 123 tokens"
+    # "eval time = 123.45 ms / 12.34 tokens per second / 123 tokens"
+
+    local prompt_tps=""
+    local eval_tps=""
+    local prompt_tokens=""
+    local eval_tokens=""
+    local prompt_ms=""
+    local eval_ms=""
+    local load_ms=""
+
+    # Try new format first
+    local new_format_line=$(grep -i '\[ Prompt:' "$output_file" 2>/dev/null)
+    if [ -n "$new_format_line" ]; then
+        # Parse new format: [ Prompt: 1272.1 t/s | Generation: 23.3 t/s ]
+        prompt_tps=$(echo "$new_format_line" | grep -oP 'Prompt:\s*\K[0-9.]+(?=\s*t/s)' 2>/dev/null || echo "$new_format_line" | sed -n 's/.*Prompt:[[:space:]]*\([0-9.]*\)[[:space:]]*t.*/\1/p')
+        eval_tps=$(echo "$new_format_line" | grep -oP 'Generation:\s*\K[0-9.]+(?=\s*t/s)' 2>/dev/null || echo "$new_format_line" | sed -n 's/.*Generation:[[:space:]]*\([0-9.]*\)[[:space:]]*t.*/\1/p')
+
+        # For new format, parse token counts from llama-cli verbose output
+        prompt_tokens=$(grep -i "prompt eval time" "$output_file" 2>/dev/null | sed -n 's/.*\[ \([0-9]* \)tokens.*/\1/p' | head -1)
+        eval_tokens=$(grep -i "eval time" "$output_file" 2>/dev/null | grep -v "prompt eval" | sed -n 's/.*\[ \([0-9]* \)tokens.*/\1/p' | head -1)
+
+        # Fallback: estimate tokens (rough approximation: 1 token ~ 4 characters)
+        if [ -z "$prompt_tokens" ] || [ "$prompt_tokens" = "0" ]; then
+            prompt_tokens=$(awk "BEGIN {printf \"%.0f\", length(\"$PROMPT\") / 4 + 1}")
+        fi
+        if [ -z "$eval_tokens" ] || [ "$eval_tokens" = "0" ]; then
+            eval_tokens=$N_PRED
+        fi
+
+        # Calculate ms from t/s
+        prompt_ms=$(awk "BEGIN {printf \"%.1f\", $prompt_tokens / $prompt_tps * 1000}")
+        eval_ms=$(awk "BEGIN {printf \"%.1f\", $eval_tokens / $eval_tps * 1000}")
+    else
+        # Try old format
+        prompt_tps=$(grep 'prompt eval time' "$output_file" 2>/dev/null | sed 's/.*\/[[:space:]]*\([0-9.]*\)[[:space:]]*tokens.*/\1/' | head -1)
+        eval_tps=$(grep 'eval time' "$output_file" 2>/dev/null | sed 's/.*\/[[:space:]]*\([0-9.]*\)[[:space:]]*tokens.*/\1/' | head -1)
+        prompt_ms=$(grep 'prompt eval time' "$output_file" 2>/dev/null | sed 's/.*=[[:space:]]*\([0-9.]*\)[[:space:]]*ms.*/\1/' | head -1)
+        eval_ms=$(grep 'eval time' "$output_file" 2>/dev/null | grep -v 'prompt eval time' | sed 's/.*=[[:space:]]*\([0-9.]*\)[[:space:]]*ms.*/\1/' | head -1)
+        prompt_tokens=$(grep 'prompt eval time' "$output_file" 2>/dev/null | sed -n 's/.*\/[[:space:]]*[0-9.]*[[:space:]]*tokens per second[[:space:]]*\/[[:space:]]*\([0-9]*\)[[:space:]]*tokens.*/\1/p' | head -1)
+        eval_tokens=$(grep 'eval time' "$output_file" 2>/dev/null | grep -v 'prompt eval' | sed -n 's/.*\/[[:space:]]*[0-9.]*[[:space:]]*tokens per second[[:space:]]*\/[[:space:]]*\([0-9]*\)[[:space:]]*tokens.*/\1/p' | head -1)
     fi
-    if [ -w /proc/sys/vm/drop_caches ]; then
-        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-    fi
 
-    # 运行测试 REPEAT 次
-    for i in $(seq 1 $REPEAT); do
-        echo "第 $i/$REPEAT 次运行..."
-        ./build/bin/llama-cli \
-            -m "$MODEL" \
-            -p "$PROMPT" \
-            -n "$N_PREDICT" \
-            -c "$N_CTX" \
-            -t "$THREADS" \
-            $args \
-            2>&1 | tee -a "$result_file"
-        echo
+    # Normalize empty to 0
+    prompt_tps="${prompt_tps:-0}"
+    eval_tps="${eval_tps:-0}"
+    prompt_ms="${prompt_ms:-0}"
+    eval_ms="${eval_ms:-0}"
+    prompt_tokens="${prompt_tokens:-0}"
+    eval_tokens="${eval_tokens:-0}"
+
+    local load_ms=$(grep 'load time' "$output_file" 2>/dev/null | sed 's/.*=[[:space:]]*\([0-9.]*\)[[:space:]]*ms.*/\1/' | head -1)
+    load_ms="${load_ms:-0}"
+
+    # Create JSON result
+    cat > "$json_file" <<EOF
+{
+    "config": "$config_name",
+    "iteration": $iteration,
+    "n_tokens_prompt": $prompt_tokens,
+    "n_tokens_predicted": $eval_tokens,
+    "n_ctx": $N_CTX,
+    "n_threads": $N_THREADS,
+    "t_prompt_processing_ms": $prompt_ms,
+    "t_prompt_tokens_per_second": $prompt_tps,
+    "t_eval_ms": $eval_ms,
+    "t_tokens_per_second": $eval_tps,
+    "t_load_ms": $load_ms,
+    "t_total_ms": $(awk "BEGIN {print $total_time * 1000}"),
+    "extra_args": "$extra_args"
+}
+EOF
+
+    log "  -> prompt: ${prompt_tps} t/s (${prompt_ms}ms, ${prompt_tokens} tok) | generation: ${eval_tps} t/s (${eval_ms}ms, ${eval_tokens} tok)"
+}
+
+# ============================================================================
+# Main
+# ============================================================================
+
+main() {
+    log "========================================"
+    log "KV Cache Optimization Benchmark"
+    log "========================================"
+    log "Results directory: $RESULTS_DIR"
+    log "Model: $MODEL"
+    log "Iterations: $N_ITERATIONS"
+    log "Threads: $N_THREADS"
+    log ""
+
+    check_dependencies
+
+    # Benchmark configurations
+    declare -A CONFIGS=(
+        ["baseline"]=""
+        ["madvise"]="--kv-madvise"
+        ["prefetch"]="--kv-prefetch"
+        ["block64"]="--kv-block-size 64"
+        ["block128"]="--kv-block-size 128"
+        ["block256"]="--kv-block-size 256"
+        ["full"]="--kv-madvise --kv-prefetch --kv-block-size 128"
+    )
+
+    # Run benchmarks
+    for config in baseline madvise prefetch block64 block128 block256 full; do
+        log ""
+        log "========================================"
+
+        for ((i=1; i<=N_ITERATIONS; i++)); do
+            run_benchmark "$config" "${CONFIGS[$config]}" "$i"
+            # Small cooldown between iterations
+            sleep 1
+        done
     done
 
-    echo "完成: $name"
-    echo
-}
+    # Combine all JSON results into a single file
+    log ""
+    log "Combining results..."
+    cat > "${RESULTS_DIR}/all_results.json" <<EOF
+[
+EOF
 
-# 1. 基线测试（无优化）
-run_benchmark "baseline" ""
-
-# 2. A1: madvise 优化
-run_benchmark "a1_madvise" "--kv-madvise"
-
-# 3. A1: mlock 优化
-run_benchmark "a1_mlock" "--kv-mlock"
-
-# 4. A1: madvise + mlock
-run_benchmark "a1_both" "--kv-madvise --kv-mlock"
-
-# 5. A3: 预取优化
-run_benchmark "a3_prefetch" "--kv-prefetch"
-
-# 6. A2: 分块布局（不同块大小）
-for block_size in 64 128 256; do
-    run_benchmark "a2_block_${block_size}" "--kv-block-size $block_size"
-done
-
-# 7. 组合优化：madvise + prefetch
-run_benchmark "comb_madvise_prefetch" "--kv-madvise --kv-prefetch"
-
-# 8. 组合优化：madvise + prefetch + block 128
-run_benchmark "comb_all_except_mlock" "--kv-madvise --kv-prefetch --kv-block-size 128"
-
-# 9. 完整组合：所有优化
-run_benchmark "comb_all" "--kv-madvise --kv-mlock --kv-prefetch --kv-block-size 128"
-
-# 生成汇总报告
-echo "===================================="
-echo "测试完成！"
-echo "===================================="
-echo "结果目录: $RESULT_DIR"
-echo
-
-# 提取性能数据
-echo "性能汇总:"
-echo "===================================="
-
-parse_results() {
-    local file="$1"
-    # 提取 tokens/s 和 load time
-    # llama-cli 输出格式类似: "load time = 1234.56 ms" 和 "10.45 tokens/s"
-    local tps=$(grep -oP '\d+\.\d+(?=\s*tokens/s)' "$file" 2>/dev/null | tail -1)
-    local load_time=$(grep -oP '\d+\.\d+(?=\s*ms.*load)' "$file" 2>/dev/null | tail -1)
-
-    if [ -n "$tps" ]; then
-        printf "%-40s | %8.2f tok/s" "$(basename $file .txt)" "$tps"
-        if [ -n "$load_time" ]; then
-            printf " | %7.2f ms" "$load_time"
+    local first=true
+    for json_file in "$RESULTS_DIR"/*.json; do
+        if [[ "$json_file" == *"all_results.json" ]]; then
+            continue
         fi
-        echo
+        if [ "$first" = true ]; then
+            cat "$json_file" >> "${RESULTS_DIR}/all_results.json"
+            first=false
+        else
+            echo "," >> "${RESULTS_DIR}/all_results.json"
+            cat "$json_file" >> "${RESULTS_DIR}/all_results.json"
+        fi
+    done
+
+    echo "]" >> "${RESULTS_DIR}/all_results.json"
+
+    # Run analysis if Python is available
+    if command -v python3 >/dev/null 2>&1; then
+        log ""
+        log "Running analysis..."
+        python3 analyze-benchmark.py "$RESULTS_DIR" --detailed || true
     fi
+
+    log ""
+    log "========================================"
+    log "Benchmark complete!"
+    log "Results saved to: $RESULTS_DIR"
+    log ""
+    log "To analyze results later:"
+    log "  python3 analyze-benchmark.py $RESULTS_DIR --detailed --csv --plots"
+    log "========================================"
 }
 
-for file in "$RESULT_DIR"/*.txt; do
-    parse_results "$file"
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model)
+            MODEL="$2"
+            shift 2
+            ;;
+        --iterations)
+            N_ITERATIONS="$2"
+            shift 2
+            ;;
+        --n-pred)
+            N_PRED="$2"
+            shift 2
+            ;;
+        --n-ctx)
+            N_CTX="$2"
+            shift 2
+            ;;
+        --threads)
+            N_THREADS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "Usage: $0 [OPTIONS]"
+            echo ""
+            echo "Options:"
+            echo "  --model PATH        Path to model file (or set MODEL env var)"
+            echo "  --iterations N      Number of iterations per config (default: 3)"
+            echo "  --n-pred N          Tokens to generate (default: 256)"
+            echo "  --n-ctx N           Context size (default: 4096)"
+            echo "  --threads N         Number of threads (default: nproc)"
+            echo ""
+            echo "Environment variables:"
+            echo "  MODEL               Path to model file"
+            echo "  N_ITERATIONS        Iterations per config"
+            echo "  N_PRED              Tokens to generate"
+            echo "  N_CTX               Context size"
+            echo "  N_THREADS           CPU threads"
+            exit 0
+            ;;
+        *)
+            error "Unknown option: $1. Use --help for usage."
+            ;;
+    esac
 done
 
-echo "===================================="
-echo ""
-echo "详细结果保存在: $RESULT_DIR/"
+main

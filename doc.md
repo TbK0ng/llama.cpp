@@ -305,7 +305,7 @@ LLAMA_KV_BLOCK_SIZE=128 \
 export MODEL=/path/to/your/model.gguf
 
 # 运行完整测试套件
-bash benchmark-kv-opts.sh
+bash output.sh
 
 # 分析结果
 python3 analyze-benchmark.py ./benchmark-results-<timestamp>
