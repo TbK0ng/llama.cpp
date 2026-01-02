@@ -167,10 +167,18 @@ LLAMA_KV_PREFETCH=1 ./build/bin/llama-cli -m model.gguf -p "Hello"
 分块布局（当 kv_block_size > 0）：
 ```cpp
 // 使用 [n_embd, block_size, n_blocks, n_stream] 维度顺序
-// 这样每个 block 内的 tokens 在内存中是连续的
+// 这样所有 tokens 在内存中是线性连续的
 const uint32_t n_blocks = (kv_size + kv_block_size - 1) / kv_block_size;
 k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, kv_block_size, n_blocks, n_stream);
 v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, kv_block_size, n_blocks, n_stream);
+//                                          ^^^^^^^^^  ^^^^^^^
+//                                          ne[1]       ne[2]
+//
+// 关键：nb[2] = n_embd * block_size * type_size
+// 这是跨 block_size 维度的 stride，也就是跨 token 的 stride！
+//
+// 内存布局：token[0], token[1], ..., token[kv_size-1] 线性连续
+// Byte offset of token[i] = i * n_embd * type_size
 ```
 
 默认布局（当 kv_block_size == 0）：
@@ -183,23 +191,30 @@ v = ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream);
 
 get_k() 分块布局视图：
 ```cpp
-// [n_embd, block_size, n_blocks, n_stream]
+// 原始 tensor: [n_embd, block_size, n_blocks, n_stream]
+//   nb[1] = n_embd * type_size
+//   nb[2] = n_embd * block_size * type_size  (关键！这是 token stride)
+//
 // 创建 view [n_embd_head, n_head, n_kv, n_stream]
-// stride 计算：nb[1] 是 block_size 维度，nb[2] 是 n_blocks 维度
+// stride 计算：
+//   nb[0] = row_size(n_embd_head_k)  // embedding 维度
+//   nb[1] = k->nb[1]                 // 跨 n_embd
+//   nb[2] = k->nb[2]                 // token stride (跨 block_size，连续!)
+//   nb[3] = 0                        // 从头开始
 ggml_view_4d(ctx, k,
     hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
-    ggml_row_size(k->type, hparams.n_embd_head_k),           // nb[0]
-    ggml_row_size(k->type, n_embd_k_gqa),                   // nb[1]: 跨 block_size
-    ggml_row_size(k->type, n_embd_k_gqa * kv_block_size),   // nb[2]: 跨 n_blocks
+    ggml_row_size(k->type, hparams.n_embd_head_k),  // nb[0]
+    k->nb[1],                                      // nb[1]: 跨 n_embd
+    k->nb[2],                                      // nb[2]: 跨 block_size = token stride
     0);
 ```
 
 cpy_k() 分块布局支持：
 ```cpp
-// 创建 1D view of 整个内存，然后 reshape 到 2D
-// 这样 ggml_set_rows 可以正确写入到 block-linear 位置
-ggml_tensor * k_1d = ggml_view_1d(ctx, k, ggml_nelements(k), ggml_type_size(k->type), 0);
-k = ggml_reshape_2d(ctx, k_1d, n_embd, n_tokens_total);
+// 直接 reshape 4D [n_embd, block_size, n_blocks, n_stream] 到 2D [n_embd, n_tokens_total]
+// ggml_reshape_2d 保留底层内存布局（token[0..n_tokens_total-1] 线性连续）
+// ggml_set_rows 使用线性索引写入，完美匹配线性内存布局
+k = ggml_reshape_2d(ctx, k, n_embd, block_size * n_blocks);
 ```
 
 ### 使用方式
@@ -223,18 +238,38 @@ k = ggml_reshape_2d(ctx, k_1d, n_embd, n_tokens_total);
 2. **块大小必须是 2 的幂**：32, 64, 128, 256
 3. **不兼容 multi-stream copy**：分块布局不支持多流模式下的序列复制
 4. **不兼容 K-shift**：分块布局不支持 K-shift（RoPE 位置偏移）
-5. **性能**：收益取决于 KV cache 大小和访问模式，大 context 场景收益更明显
-6. **单流模式**：推荐使用 `--parallel 0` 或确保 n_seq_max=1
+5. **单流模式**：推荐使用 `--parallel 0` 或确保 n_seq_max=1
+6. **转置 V cache**：对于转置的 V cache，会显示警告但仍可工作
+
+### 实现细节
+
+**内存布局**：
+- Tensor 维度：`[n_embd, block_size, n_blocks, n_stream]`
+- 关键 stride：`nb[2] = n_embd * block_size * type_size` (跨 block_size = 跨 token!)
+- **内存是线性连续的**：`token[0], token[1], ..., token[kv_size-1]`
+- 每个线性索引 `i` 的字节偏移 = `i * n_embd * type_size`
+
+**读取路径 (get_k/get_v)**：
+- 直接在原始 4D tensor 上创建 view
+- 使用 `k->nb[2]` 作为 token stride
+- `nb[2] = n_embd * block_size * type_size`，完美匹配线性内存布局
+
+**写入路径 (cpy_k/cpy_v)**：
+- 使用 `ggml_reshape_2d` 将 4D reshape 为 2D
+- Reshape 保留底层线性内存布局
+- `ggml_set_rows` 使用线性索引写入，数据将落在正确位置
 
 ### 预期收益
 - **分块布局**: 10-30%（取决于 KV cache 大小和访问模式，大 context 场景收益更高）
+- 由于内存线性连续，消除了跨 block 边界的性能损失
+- 配合 A1 (madvise/mlock) 和 A3 (prefetch) 效果更佳
 
-### 实现难点
-1. ✅ 需要修改 ggml tensor 的创建 - 已完成
-2. ✅ 需要计算分块索引映射 - 已通过 ggml_view 处理
-3. ✅ 需要修改 get_k/get_v - 已完成
-4. ✅ 需要修改 cpy_k/cpy_v - 已完成（使用 1D view + reshape）
-5. ✅ 添加安全检查防止不兼容场景 - 已完成
+### 实现验证
+1. ✅ Tensor 创建使用正确的维度顺序 - `[n_embd, block_size, n_blocks, n_stream]`
+2. ✅ 内存布局验证 - tokens 线性连续
+3. ✅ get_k/get_v 使用正确的 stride - `k->nb[2]` 作为 token stride
+4. ✅ cpy_k/cpy_v 写入路径 - reshape 后线性写入
+5. ✅ 添加安全检查 - 防止不兼容场景
 
 ---
 

@@ -3,7 +3,8 @@
     "allow": [
       "Bash(cmake:*)",
       "Edit",
-      "Read"
+      "Read",
+      "Bash(cmd:*)"
     ]
   }
 }
