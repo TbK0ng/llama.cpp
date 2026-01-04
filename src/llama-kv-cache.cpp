@@ -1241,45 +1241,10 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
         }
     }
 
-    // A2: Block layout support
-    if (kv_block_size > 0) {
-        // Block layout: [n_embd, block_size, n_blocks, n_stream]
-        // For simplicity, we only support s0 = 0 in block layout mode
-        if (sinfo.s0 != 0) {
-            LLAMA_LOG_WARN("%s: block layout only supports s0=0, got s0=%u. Falling back to linear view.\n",
-                    __func__, sinfo.s0);
-        }
-
-        // IMPORTANT: Create a 4D view directly on the block-linear layout tensor.
-        // Same as get_k(), we use v->nb[2] for nb[2] to get contiguous token access.
-        //
-        // Original: [n_embd, block_size, n_blocks, n_stream]
-        // View: [n_embd_head_v, n_head_kv, n_kv, ns]
-        if (!v_trans) {
-            // note: v->nb[1] <= v->nb[2]
-            // Create 4D view using v->nb[2] for contiguous token stride
-            return ggml_view_4d(ctx, v,
-                    hparams.n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
-                    ggml_row_size(v->type, hparams.n_embd_head_v),           // nb[0]: stride for embedding dimension
-                    v->nb[1],                                               // nb[1]: stride for head dimension (跨 n_embd)
-                    v->nb[2],                                               // nb[2]: stride for token (跨 block_size, contiguous!)
-                    0);  // Start from beginning (s0=0)
-        }
-
-        // note: v->nb[1] > v->nb[2]
-        // For transposed V cache with block layout
-        // The view dimensions are [n_kv, n_head_kv, n_embd_head_v, ns]
-        //
-        // Using v->nb[2] for nb[0] gives contiguous access across tokens.
-        LLAMA_LOG_WARN("%s: transposed V cache with block layout - using direct view with contiguous stride\n", __func__);
-        return ggml_view_4d(ctx, v,
-                n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v, ns,
-                v->nb[2],                                               // nb[0]: stride for n_kv (跨 block_size, contiguous!)
-                v->nb[1],                                               // nb[1]: stride for n_head_kv (跨 n_embd)
-                ggml_row_size(v->type, hparams.n_embd_head_v),          // nb[2]: stride for n_embd_head_v
-                0);  // Start from beginning (s0=0)
-    }
-
+    // A2: Block-aligned layout uses the SAME code path as default
+    // The only difference is that kv_size is padded to block_size,
+    // which provides better memory alignment for improved cache performance.
+    // Both layouts are [n_embd, kv_size, n_stream] with linear token access.
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
         return ggml_view_4d(ctx, v,

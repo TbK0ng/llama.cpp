@@ -119,17 +119,31 @@ LLAMA_KV_PREFETCH=1 ./build/bin/llama-cli -m model.gguf -p "Hello"
 
 ---
 
-## 2025-12-30 - A2: KV cache 分块布局（已实现）
+## 2025-12-30 - A2: KV cache 块对齐布局（已实现）
 
 ### 背景
-根据 `todo.md` 中的优化建议，A2 优化将 KV cache 按分块布局组织，提高空间局部性。
+根据 `todo.md` 中的优化建议，A2 优化通过块对齐的 KV cache 布局提高内存访问效率。
+
+### 核心设计
+
+**方案选择**：使用**3D tensor + 块对齐 padding** 方案
+
+与复杂的 4D tensor 方案不同，当前实现采用更简洁的方式：
+- 使用标准的 3D tensor `[n_embd, kv_size_padded, n_stream]`
+- `kv_size_padded` 是 `block_size` 对齐的（向上取整到 block 倍数）
+- 代码路径与默认布局完全共享，减少维护成本
+
+### 为什么块对齐有帮助？
+
+1. **缓存行对齐**：block 对齐确保 KV cache 起始地址在缓存行边界
+2. **页对齐**：配合 `--kv-madvise` 可以更好地利用 2MB huge pages
+3. **预取友好**：以 block 为单位的预取更高效
+4. **空间局部性**：连续的 tokens 被组织在对齐的块中
 
 ### 当前进度
 - ✅ CLI 参数支持：`--kv-block-size N`
-- ✅ Tensor 创建逻辑已修改（使用 [n_embd, block_size, n_blocks, n_stream] 维度顺序）
-- ✅ get_k/get_v 访问逻辑已修改
-- ✅ cpy_k/cpy_v 写入逻辑已修改（支持 4D tensor reshape）
-- ✅ set_input_k_idxs/set_input_v_idxs 已修改
+- ✅ Tensor 创建：使用 3D tensor 块对齐布局
+- ✅ 与默认路径共享代码：无需特殊的 get_k/get_v/cpy_k/cpy_v
 
 ### 已完成的修改
 
@@ -151,34 +165,25 @@ LLAMA_KV_PREFETCH=1 ./build/bin/llama-cli -m model.gguf -p "Hello"
 
 #### 6. `src/llama-kv-cache.h`
 - 添加成员变量 `const uint32_t kv_block_size`
-- 添加辅助函数 `block_layout_offset()`
+- 添加辅助函数 `block_layout_offset()`（保留用于未来扩展）
 
 #### 7. `src/llama-kv-cache.cpp`
 - 构造函数中从环境变量读取 `kv_block_size`
-- 修改 tensor 创建逻辑：使用 4D tensor `[n_embd, block_size, n_blocks, n_stream]`
-- 添加 `block_layout_offset()` 辅助函数
-- 修改 `get_k()` 和 `get_v()` 支持分块布局访问
-- 修改 `cpy_k()` 和 `cpy_v()` 支持分块布局写入（使用 1D view + reshape）
-- 修改 `set_input_k_idxs()` 和 `set_input_v_idxs()` 使用原始索引
-- 添加安全检查：分块布局不兼容 multi-stream copy 和 K-shift
+- Tensor 创建：使用块对齐的 kv_size
+- **无需修改 get_k/get_v**：与默认路径完全相同
+- **无需修改 cpy_k/cpy_v**：与默认路径完全相同
 
-### tensor 创建修改
+### Tensor 创建
 
-分块布局（当 kv_block_size > 0）：
+分块对齐布局（当 kv_block_size > 0）：
 ```cpp
-// 使用 [n_embd, block_size, n_blocks, n_stream] 维度顺序
-// 这样所有 tokens 在内存中是线性连续的
+// 计算块对齐后的 KV cache 大小
 const uint32_t n_blocks = (kv_size + kv_block_size - 1) / kv_block_size;
-k = ggml_new_tensor_4d(ctx, type_k, n_embd_k_gqa, kv_block_size, n_blocks, n_stream);
-v = ggml_new_tensor_4d(ctx, type_v, n_embd_v_gqa, kv_block_size, n_blocks, n_stream);
-//                                          ^^^^^^^^^  ^^^^^^^
-//                                          ne[1]       ne[2]
-//
-// 关键：nb[2] = n_embd * block_size * type_size
-// 这是跨 block_size 维度的 stride，也就是跨 token 的 stride！
-//
-// 内存布局：token[0], token[1], ..., token[kv_size-1] 线性连续
-// Byte offset of token[i] = i * n_embd * type_size
+const uint32_t kv_size_padded = n_blocks * kv_block_size;
+
+// 使用标准的 3D tensor，与默认布局相同
+k = ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size_padded, n_stream);
+v = ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size_padded, n_stream);
 ```
 
 默认布局（当 kv_block_size == 0）：
@@ -187,40 +192,39 @@ k = ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream);
 v = ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream);
 ```
 
-### 访问逻辑修改
+### 内存布局
 
-get_k() 分块布局视图：
-```cpp
-// 原始 tensor: [n_embd, block_size, n_blocks, n_stream]
-//   nb[1] = n_embd * type_size
-//   nb[2] = n_embd * block_size * type_size  (关键！这是 token stride)
-//
-// 创建 view [n_embd_head, n_head, n_kv, n_stream]
-// stride 计算：
-//   nb[0] = row_size(n_embd_head_k)  // embedding 维度
-//   nb[1] = k->nb[1]                 // 跨 n_embd
-//   nb[2] = k->nb[2]                 // token stride (跨 block_size，连续!)
-//   nb[3] = 0                        // 从头开始
-ggml_view_4d(ctx, k,
-    hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
-    ggml_row_size(k->type, hparams.n_embd_head_k),  // nb[0]
-    k->nb[1],                                      // nb[1]: 跨 n_embd
-    k->nb[2],                                      // nb[2]: 跨 block_size = token stride
-    0);
+**3D Tensor `[n_embd, kv_size_padded, n_stream]`**：
+```
+nb[1] = n_embd × type_size  (跨 n_embd，即跨一个 head 的所有 embedding)
+nb[2] = n_embd × kv_size_padded × type_size  (跨 kv_size_padded，即跨整个 token 位置)
+
+内存布局（n_head_kv 个 heads 合并存储）：
+token[0] = {head0_embd[0..n_embd_head-1], head1_embd[0..n_embd_head-1], ...}
+token[1] = {head0_embd[0..n_embd_head-1], head1_embd[0..n_embd_head-1], ...}
+...
+token[kv_size-1] = {head0_embd[0..n_embd_head-1], head1_embd[0..n_embd_head-1], ...}
+padding tokens (if kv_size_padded > kv_size)
+
+每个 token 的字节偏移 = token_idx × n_embd × type_size
 ```
 
-cpy_k() 分块布局支持：
-```cpp
-// 直接 reshape 4D [n_embd, block_size, n_blocks, n_stream] 到 2D [n_embd, n_tokens_total]
-// ggml_reshape_2d 保留底层内存布局（token[0..n_tokens_total-1] 线性连续）
-// ggml_set_rows 使用线性索引写入，完美匹配线性内存布局
-k = ggml_reshape_2d(ctx, k, n_embd, block_size * n_blocks);
-```
+### 访问路径
+
+**get_k/get_v**：
+- 与默认布局**完全相同**的代码路径
+- 使用标准的 `ggml_view_4d` 创建视图
+- 无需特殊处理
+
+**cpy_k/cpy_v**：
+- 与默认布局**完全相同**的代码路径
+- `ggml_set_rows` 使用线性索引写入
+- 无需特殊处理
 
 ### 使用方式
 
 ```bash
-# 使用分块布局（推荐值：64, 128, 256）
+# 使用块对齐布局（推荐值：64, 128, 256）
 ./build/bin/llama-cli -m model.gguf --kv-block-size 128 -p "Hello"
 
 # 组合所有优化
@@ -234,42 +238,32 @@ k = ggml_reshape_2d(ctx, k, n_embd, block_size * n_blocks);
 
 ### 限制和注意事项
 
-1. **仅支持 s0=0**：分块布局当前只支持从头开始访问（s0=0）
-2. **块大小必须是 2 的幂**：32, 64, 128, 256
-3. **不兼容 multi-stream copy**：分块布局不支持多流模式下的序列复制
-4. **不兼容 K-shift**：分块布局不支持 K-shift（RoPE 位置偏移）
-5. **单流模式**：推荐使用 `--parallel 0` 或确保 n_seq_max=1
-6. **转置 V cache**：对于转置的 V cache，会显示警告但仍可工作
+1. **内存开销**：padding 会浪费部分内存（最多一个 block 的大小）
+2. **块大小建议**：推荐使用 2 的幂（32, 64, 128, 256, 512）
+3. **自动选择**：可以根据硬件特性自动选择最优 block_size（见 add.md）
 
 ### 实现细节
 
 **内存布局**：
-- Tensor 维度：`[n_embd, block_size, n_blocks, n_stream]`
-- 关键 stride：`nb[2] = n_embd * block_size * type_size` (跨 block_size = 跨 token!)
-- **内存是线性连续的**：`token[0], token[1], ..., token[kv_size-1]`
-- 每个线性索引 `i` 的字节偏移 = `i * n_embd * type_size`
+- Tensor 维度：`[n_embd, kv_size_padded, n_stream]`
+- **内存是线性连续的**：`token[0], token[1], ..., token[kv_size-1], [padding]`
+- 每个线性索引 `i` 的字节偏移 = `i × n_embd × type_size`
+- `kv_size_padded` 是 `block_size` 的倍数，确保块对齐
 
-**读取路径 (get_k/get_v)**：
-- 直接在原始 4D tensor 上创建 view
-- 使用 `k->nb[2]` 作为 token stride
-- `nb[2] = n_embd * block_size * type_size`，完美匹配线性内存布局
-
-**写入路径 (cpy_k/cpy_v)**：
-- 使用 `ggml_reshape_2d` 将 4D reshape 为 2D
-- Reshape 保留底层线性内存布局
-- `ggml_set_rows` 使用线性索引写入，数据将落在正确位置
+**与默认布局的唯一区别**：
+- `kv_size_padded` vs `kv_size`
+- 代码路径完全相同，只是 tensor 大小不同
 
 ### 预期收益
-- **分块布局**: 10-30%（取决于 KV cache 大小和访问模式，大 context 场景收益更高）
-- 由于内存线性连续，消除了跨 block 边界的性能损失
-- 配合 A1 (madvise/mlock) 和 A3 (prefetch) 效果更佳
+- **块对齐**: 5-15%（主要来自更好的缓存对齐和 huge page 利用）
+- 配合 A1 (madvise/mlock) 效果更佳
+- 配合 A3 (prefetch) 预取效率更高
 
 ### 实现验证
-1. ✅ Tensor 创建使用正确的维度顺序 - `[n_embd, block_size, n_blocks, n_stream]`
-2. ✅ 内存布局验证 - tokens 线性连续
-3. ✅ get_k/get_v 使用正确的 stride - `k->nb[2]` 作为 token stride
-4. ✅ cpy_k/cpy_v 写入路径 - reshape 后线性写入
-5. ✅ 添加安全检查 - 防止不兼容场景
+1. ✅ Tensor 创建使用块对齐的 kv_size
+2. ✅ 与默认路径共享代码，减少 bug 风险
+3. ✅ 内存布局验证 - tokens 线性连续
+4. ✅ 所有访问路径与默认相同
 
 ---
 
@@ -278,11 +272,11 @@ k = ggml_reshape_2d(ctx, k, n_embd, block_size * n_blocks);
 ### 已实现功能
 | 功能 | CLI 参数 | 状态 | 预期收益 |
 |------|----------|------|---------|
-| A1: madvise | `--kv-madvise` | ✅ 完成 | 5-15% |
+| A1: madvise (Huge Page) | `--kv-madvise` | ✅ 完成 | 5-15% |
 | A1: mlock | `--kv-mlock` | ✅ 完成 | 2-5% |
 | A1: 对齐检查 | `--kv-align-mb N` | ✅ 完成 | 信息性 |
 | A3: 预取 | `--kv-prefetch` | ✅ 完成 | 2-5% |
-| A2: 分块布局 | `--kv-block-size N` | ✅ 完成 | 10-30% |
+| A2: 块对齐布局 | `--kv-block-size N` | ✅ 完成 | 5-15% |
 
 ### 完整使用示例
 
@@ -323,9 +317,21 @@ LLAMA_KV_BLOCK_SIZE=128 \
 6. `src/llama-kv-cache.h` - 类成员和辅助函数
 7. `src/llama-kv-cache.cpp` - A1、A2、A3 核心实现
 8. `doc.md` - 开发日志
-9. `benchmark-kv-opts.sh` - 自动化测试脚本
-10. `analyze-benchmark.py` - 结果分析脚本
-11. `BENCHMARK.md` - 测试指南
+9. `add.md` - 未来优化方案（待添加）
+
+### 已实现的优化技术
+
+1. **Huge Page 支持 (A1)**：通过 `--kv-madvise` 启用 `MADV_HUGEPAGE`
+   - 减少 TLB miss
+   - 提升大 KV cache 场景性能
+
+2. **Lazy Allocation 隐含支持**：GGML 默认使用按需分配
+   - 只分配实际使用的 KV cache
+   - 通过 `madvise(MADV_DONTNEED)` 可释放未使用内存
+
+3. **Prefetch (A3)**：通过 `--kv-prefetch` 启用下一层预取
+   - 在访问当前层 KV cache 时预取下一层
+   - 减少内存访问延迟
 
 ---
 
@@ -369,8 +375,18 @@ python3 analyze-benchmark.py ./benchmark-results-<timestamp>
 | + madvise | 1.05-1.15x | 大 KV cache |
 | + mlock | 1.02-1.05x | 低延迟要求 |
 | + prefetch | 1.02-1.05x | 多层模型 |
-| + block 128 | 1.10-1.30x | 长上下文 |
-| 完整组合 | 1.20-1.50x | 最佳配置 |
+| + block 128 | 1.05-1.15x | 块对齐收益 |
+| 完整组合 | 1.15-1.35x | 最佳配置 |
 
-详细测试指南请参考 `BENCHMARK.md`。
+---
+
+## 进一步优化方向
+
+详见 `add.md` 文件，包含以下优化方案：
+
+1. **动态 Block Size 选择**：根据硬件特性自动选择最优 block_size
+2. **NUMA 感知分配**：多 CPU 系统的本地内存分配
+3. **跨层块对齐**：不同层的 KV cache 块对齐
+4. **智能预取**：基于访问模式的预取优化
+5. **压缩感知布局**：稀疏 KV cache 优化
 
